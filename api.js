@@ -23,17 +23,28 @@
   function lsDel(key) { try { window.localStorage.removeItem(key); } catch (e) { /* ignore */ } }
 
   // Keys: from the URL; Gordon's key is remembered in case a home-screen shortcut drops it.
+  // The admin key never goes in Gordon's slot (see forgetIfAdminKey below for ?k=ADMIN_KEY).
   var k = params.get('k') || '';
   var admin = params.get('admin') || '';
-  if (k) lsSet('gc_k', k); else if (!admin) k = lsGet('gc_k', '') || '';
+  var keyFromUrl = !!(k && !admin);
+  var previousK = lsGet('gc_k', '') || '';
+  if (admin) k = '';
+  else if (k) lsSet('gc_k', k);
+  else k = previousK;
 
   function ApiError(message, opts) {
     var err = new Error(message);
     err.offline = !!(opts && opts.offline);
     err.server = !!(opts && opts.server);
     err.notAllowed = !!(opts && opts.notAllowed);
+    // permanent: the server read the request and said no (too long, not found, not allowed, closed topic...).
+    // Sending it again won't help. Everything else (no connection, server hiccup) is worth retrying.
+    err.permanent = !!(opts && opts.permanent);
     return err;
   }
+
+  // Server messages that mean "try again later" rather than "no".
+  var TEMPORARY_ERROR = /try again|busy|out of storage/i;
 
   function authParams() {
     var p = {};
@@ -50,7 +61,8 @@
       }
       if (!data || data.ok !== true) {
         var msg = (data && data.error) || 'Something went wrong.';
-        throw ApiError(msg, { server: true, notAllowed: msg === 'Not allowed' });
+        throw ApiError(msg, { server: true, notAllowed: msg === 'Not allowed',
+          permanent: !!(data && data.error) && !TEMPORARY_ERROR.test(msg) });
       }
       return data;
     });
@@ -67,14 +79,17 @@
     return fetch(url, { method: 'GET', redirect: 'follow' }).then(handleResponse, netFail);
   }
 
-  function httpPost(body) {
-    var b = Object.assign({}, authParams(), body);
-    return fetch(BACKEND, {
+  function httpPost(body, opts) {
+    var b = JSON.stringify(Object.assign({}, authParams(), body));
+    var init = {
       method: 'POST',
       redirect: 'follow',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(b)
-    }).then(handleResponse, netFail);
+      body: b
+    };
+    // keepalive lets a small save finish while the page closes (browsers cap it at 64 KB).
+    if (opts && opts.keepalive && b.length < 60000) init.keepalive = true;
+    return fetch(BACKEND, init).then(handleResponse, netFail);
   }
 
   /* ---------------- Demo backend (localStorage) ---------------- */
@@ -161,7 +176,7 @@
     module: function (id) {
       return loadDemoModules().then(function (mods) {
         var m = mods.filter(function (x) { return x.id === id; })[0];
-        if (!m || !visibleInDemo(m)) throw ApiError('That topic was not found.', { server: true });
+        if (!m || !visibleInDemo(m)) throw ApiError('That topic was not found.', { server: true, permanent: true });
         return { ok: true, module: m, answers: db().answers[id] || {} };
       });
     },
@@ -239,14 +254,24 @@
     getModule: function (id) {
       return DEMO ? demo.module(id) : httpGet({ action: 'module', id: id });
     },
-    saveAnswer: function (moduleId, questionId, answer) {
+    // Called once the server says which key this is: an admin key typed as ?k= is not kept for Gordon.
+    forgetIfAdminKey: function (role) {
+      if (role !== 'admin' || !keyFromUrl) return;
+      if (previousK && previousK !== k) lsSet('gc_k', previousK); else lsDel('gc_k');
+    },
+    keyFromUrl: keyFromUrl,
+    ping: function () {
+      return DEMO ? Promise.resolve({ ok: true, role: admin ? 'admin' : 'gordon' }) : httpGet({ action: 'ping' });
+    },
+    saveAnswer: function (moduleId, questionId, answer, opts) {
       var body = { action: 'saveAnswer', moduleId: moduleId, questionId: questionId, answer: answer };
-      return DEMO ? demo.saveAnswer(body) : httpPost(body);
+      return DEMO ? demo.saveAnswer(body) : httpPost(body, opts);
     },
     uploadMedia: function (o) {
       var body = { action: 'uploadMedia', moduleId: o.moduleId, questionId: o.questionId,
         kind: o.kind, mimeType: o.mimeType, base64: o.base64 };
       if (o.durationSec != null) body.durationSec = o.durationSec;
+      if (o.uploadId) body.uploadId = o.uploadId;
       return DEMO ? demo.uploadMedia(body) : httpPost(body);
     },
     getAllAnswers: function () {

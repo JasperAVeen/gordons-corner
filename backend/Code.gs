@@ -7,7 +7,7 @@
  *   GET  ?action=modules&k=KEY            -> {modules:[{id,title,intro,status,questionCount,answeredCount}]}
  *   GET  ?action=module&id=ID&k=KEY       -> {module:{...}, answers:{[questionId]: Answer}}
  *   POST {action:"saveAnswer", k, moduleId, questionId, answer}            -> {saved: Answer}
- *   POST {action:"uploadMedia", k, moduleId, questionId, kind, mimeType, base64, durationSec?}
+ *   POST {action:"uploadMedia", k, moduleId, questionId, kind, mimeType, base64, durationSec?, uploadId?}
  *                                         -> {mediaId, url, kind, durationSec?, transcript?, transcribeError?}
  *   GET  ?action=answers&admin=KEY[&moduleId=ID] -> {modules:[full module json], answers:[Row]}
  *   POST {action:"saveModule", admin, module}  -> {saved:true, id}
@@ -25,6 +25,8 @@ var MEDIA_FOLDER_NAME = "Gordon's Corner media";
 var DEFAULT_TRANSCRIBE_MODEL = 'gpt-4o-mini-transcribe';
 var MAX_CELL = 49000;                 // Google Sheets cells hold at most 50,000 characters
 var MAX_MEDIA_BYTES = 24 * 1024 * 1024; // OpenAI's transcription limit is 25 MB
+var UPLOAD_MEMORY_SEC = 6 * 60 * 60;    // a retried upload (same uploadId) within 6 hours returns the first result
+var ID_PATTERN = /^[A-Za-z0-9-]{1,64}$/; // question ids: letters, numbers and dashes
 
 // ---------------------------------------------------------------- one-off setup (run from the editor)
 
@@ -82,8 +84,9 @@ function handle_(req) {
     if (!role) return json_({ ok: false, error: 'Not allowed' });
     var actions = { ping: actPing_, modules: actModules_, module: actModule_, saveAnswer: actSaveAnswer_,
       uploadMedia: actUploadMedia_, answers: actAnswers_, saveModule: actSaveModule_ };
-    var fn = actions[req.action];
-    if (!fn) return json_({ ok: false, error: 'Unknown action' });
+    var name = String(req.action || '');
+    if (!Object.prototype.hasOwnProperty.call(actions, name)) return json_({ ok: false, error: 'Unknown action' });
+    var fn = actions[name];
     var out = fn(req, role);
     out.ok = true;
     return json_(out);
@@ -153,7 +156,13 @@ function actModule_(req, role) {
   return { module: m, answers: answers };
 }
 
+/** Admin preview (index.html?admin=KEY) must never overwrite Gordon's answers. */
+function refuseAdminWrite_(role) {
+  if (role === 'admin') throw fail_('Preview: answers are not saved');
+}
+
 function actSaveAnswer_(req, role) {
+  refuseAdminWrite_(role);
   var m = getVisibleModule_(req.moduleId, role);
   var q = findQuestion_(m, req.questionId);
   var a = cleanAnswer_(req.answer);
@@ -165,14 +174,20 @@ function actSaveAnswer_(req, role) {
     a.text || '', (a.choices || []).join('; '), a.other || '', a.rating == null ? '' : a.rating,
     media.map(function (x) { return x.transcript || ''; }).filter(String).join('\n\n'),
     media.map(function (x) { return x.url || ''; }).filter(String).join('\n'),
-    a['private'] ? 'yes' : '', a.skipped ? 'yes' : '', raw];
-  withLock_(function () { sheet_('Answers', ANSWER_HEADERS).appendRow(row.map(cellSafe_)); });
+    a['private'] ? 'yes' : '', a.skipped ? 'yes' : '', raw].map(cellSafe_);
+  row[1] = textCell_(m.id); row[3] = textCell_(q.question.id);
+  withLock_(function () { sheet_('Answers', ANSWER_HEADERS).appendRow(row); });
   return { saved: a };
 }
 
 function actUploadMedia_(req, role) {
+  refuseAdminWrite_(role);
   var m = getVisibleModule_(req.moduleId, role);
   var q = findQuestion_(m, req.questionId);
+  // A retry of an upload that already worked (e.g. the reply was lost) gets the same answer, not a second file.
+  var memoKey = uploadMemoKey_(req.uploadId, m.id, q.question.id);
+  var remembered = memoKey ? cacheGet_(memoKey) : null;
+  if (remembered) return remembered;
   var kind = req.kind === 'photo' ? 'photo' : req.kind === 'audio' ? 'audio' : null;
   if (!kind) throw fail_('Unknown media kind');
   var mime = String(req.mimeType || '').split(';')[0].trim().toLowerCase()
@@ -197,7 +212,26 @@ function actUploadMedia_(req, role) {
     out.transcript = t.text;
     if (t.error) out.transcribeError = t.error;
   }
+  if (memoKey) cachePut_(memoKey, out);
   return out;
+}
+
+function uploadMemoKey_(uploadId, moduleId, questionId) {
+  var id = String(uploadId || '');
+  if (!/^[A-Za-z0-9_-]{8,80}$/.test(id)) return null;
+  return 'up|' + moduleId + '|' + questionId + '|' + id;
+}
+
+/** CacheService helpers: never let a cache problem break a save. */
+function cacheGet_(key) {
+  try {
+    var v = CacheService.getScriptCache().get(key);
+    return v ? JSON.parse(v) : null;
+  } catch (err) { return null; }
+}
+function cachePut_(key, value) {
+  try { CacheService.getScriptCache().put(key, JSON.stringify(value), UPLOAD_MEMORY_SEC); }
+  catch (err) { console.error('Cache put failed: ' + err); }
 }
 
 function actAnswers_(req, role) {
@@ -250,6 +284,7 @@ function actSaveModule_(req, role) {
     if (!s || !Array.isArray(s.questions)) throw fail_('Every section needs a questions list');
     s.questions.forEach(function (q) {
       if (!q || !q.id || !q.type) throw fail_('Every question needs an id and a type');
+      if (typeof q.id !== 'string' || !ID_PATTERN.test(q.id)) throw fail_('Question ids must be letters, numbers and dashes: ' + String(q.id).slice(0, 64));
       if (seen[q.id]) throw fail_('Question id used twice: ' + q.id);
       seen[q.id] = true;
     });
@@ -260,8 +295,9 @@ function actSaveModule_(req, role) {
   withLock_(function () {
     var sh = sheet_('Modules', MODULE_HEADERS), values = allRows_(sh);
     var record = [m.id, m.status, m.title, raw, now].map(cellSafe_);
+    record[0] = textCell_(m.id);
     for (var i = 0; i < values.length; i++) {
-      if (String(values[i][0]) === m.id) { sh.getRange(i + 2, 1, 1, record.length).setValues([record]); return; }
+      if (idCell_(values[i][0]) === m.id) { sh.getRange(i + 2, 1, 1, record.length).setValues([record]); return; }
     }
     sh.appendRow(record);
   });
@@ -315,10 +351,11 @@ function latestAnswers_(detail) {
   allRows_(sheet_('Answers', ANSWER_HEADERS)).forEach(function (r) {
     var a;
     try { a = JSON.parse(r[14]); } catch (err) { return; }
-    var key = r[1] + '|' + r[3];
+    var mid = idCell_(r[1]), qid = idCell_(r[3]);
+    var key = mid + '|' + qid;
     var prev = out[key];
-    out[key] = { answer: a, versions: (prev ? prev.versions : 0) + 1, moduleId: String(r[1]),
-      questionId: String(r[3]), sectionTitle: String(r[2] || ''), prompt: String(r[4] || ''), type: String(r[5] || '') };
+    out[key] = { answer: a, versions: (prev ? prev.versions : 0) + 1, moduleId: mid,
+      questionId: qid, sectionTitle: String(r[2] || ''), prompt: String(r[4] || ''), type: String(r[5] || '') };
   });
   if (!detail) Object.keys(out).forEach(function (k) { out[k] = out[k].answer; });
   return out;
@@ -339,12 +376,13 @@ function cleanAnswer_(a) {
   if (a.other != null) out.other = String(a.other);
   if (a.rating != null && a.rating !== '') {
     var r = Number(a.rating);
-    if (!isFinite(r)) throw fail_('Rating must be a number');
+    if (!isFinite(r) || r < 1 || r > 5 || Math.round(r) !== r) throw fail_('Rating must be a whole number from 1 to 5');
     out.rating = r;
   }
   if (Array.isArray(a.media)) {
-    out.media = a.media.filter(function (x) { return x && x.mediaId; }).map(function (x) {
-      var item = { mediaId: String(x.mediaId), kind: x.kind === 'photo' ? 'photo' : 'audio', url: String(x.url || '') };
+    // The link is always rebuilt from the Drive file id: links sent by the page are ignored.
+    out.media = a.media.filter(function (x) { return x && /^[A-Za-z0-9_-]{1,200}$/.test(String(x.mediaId || '')); }).map(function (x) {
+      var item = { mediaId: String(x.mediaId), kind: x.kind === 'photo' ? 'photo' : 'audio', url: driveUrl_(String(x.mediaId)) };
       if (x.transcript != null) item.transcript = String(x.transcript);
       if (x.durationSec != null && isFinite(Number(x.durationSec))) item.durationSec = Number(x.durationSec);
       return item;
@@ -376,6 +414,14 @@ function allRows_(sh) {
   if (last < 2) return [];
   return sh.getRange(2, 1, last - 1, sh.getLastColumn()).getValues();
 }
+
+function driveUrl_(fileId) { return 'https://drive.google.com/file/d/' + encodeURIComponent(fileId) + '/view'; }
+
+/** An id written as text, so Sheets never turns e.g. "1-2" into a date or "007" into 7. */
+function textCell_(id) { return "'" + String(id); }
+
+/** Reads an id cell back (a leading apostrophe, if any, is not part of the id). */
+function idCell_(v) { return String(v == null ? '' : v).replace(/^'/, ''); }
 
 /** Stops typed text being treated as a formula, and trims to the cell limit. */
 function cellSafe_(v) {

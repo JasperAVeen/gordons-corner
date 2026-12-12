@@ -36,6 +36,18 @@
     if (!sec) return '';
     return Math.floor(sec / 60) + ':' + ('0' + (sec % 60)).slice(-2);
   }
+  // Only real web links (the Drive view links) are shown as links: never javascript:, data: and the like.
+  function webLink(url) { return /^https:\/\//i.test(String(url || '')) ? String(url) : null; }
+
+  // Gordon's own words, quoted in the Markdown so a line starting with #, -, > or ** stays plain text.
+  function quote(text) {
+    return String(text).replace(/\r\n?/g, '\n').split('\n').map(function (l) { return l.trim() ? '> ' + l : '>'; }).join('\n');
+  }
+  // A short piece of his words inside a line (e.g. "Other: ..."): one line, Markdown characters escaped.
+  function inlineText(text) {
+    return String(text).replace(/\s*\n\s*/g, ' ').replace(/([\\`*_#>\[\]<])/g, '\\$1');
+  }
+
   function isTrue(v) { return v === true || v === 'TRUE' || v === 'true' || v === 1 || v === '1'; }
 
   // A row may carry the full Answer in rawJson; otherwise rebuild it from the columns.
@@ -115,8 +127,12 @@
     opts.push({ id: '__all', label: 'Everything' });
     opts.forEach(function (o) {
       picker.appendChild(el('button', { type: 'button', className: 'chip' + (o.id === selected ? ' is-on' : ''), role: 'tab',
-        'aria-selected': o.id === selected ? 'true' : 'false',
-        onclick: function () { selected = o.id; api.lsSet('gc_reader_sel', selected); render(); } }, [
+        'aria-selected': o.id === selected ? 'true' : 'false', 'data-id': o.id,
+        onclick: function () {
+          selected = o.id; api.lsSet('gc_reader_sel', selected); render();
+          // Keep keyboard focus on the chip just chosen (render() rebuilt the page).
+          Array.prototype.forEach.call(root.querySelectorAll('.chip'), function (c) { if (c.getAttribute('data-id') === o.id) c.focus(); });
+        } }, [
         o.label, o.status && o.status !== 'live' ? el('span', { className: 'tag tag-small', text: o.status }) : null
       ]));
     });
@@ -195,7 +211,8 @@
         var src = api.playableSrc(m);
         card.appendChild(el('div', { className: 'r-media' }, [
           src ? el('img', { className: 'r-photo', src: src, alt: 'Photo ' + photoN + ' from Gordon' }) : null,
-          m.url && !/^demo:/.test(m.url) ? el('a', { href: m.url, target: '_blank', rel: 'noopener noreferrer', text: 'Open photo ' + photoN }) : null
+          webLink(m.url) ? el('a', { href: webLink(m.url), target: '_blank', rel: 'noopener noreferrer',
+            'aria-label': 'Open photo ' + photoN + ' in Google Drive', text: 'Open photo ' + photoN }) : null
         ]));
       } else {
         audioN++;
@@ -204,7 +221,8 @@
         card.appendChild(el('div', { className: 'r-media' }, [
           el('p', { className: 'r-media-label', text: label }),
           asrc ? el('audio', { controls: true, preload: 'none', playsinline: true, src: asrc, 'aria-label': label }) : null,
-          !asrc && m.url && !/^demo:/.test(m.url) ? el('a', { href: m.url, target: '_blank', rel: 'noopener noreferrer', text: 'Listen in Google Drive' }) : null,
+          !asrc && webLink(m.url) ? el('a', { href: webLink(m.url), target: '_blank', rel: 'noopener noreferrer',
+            'aria-label': 'Listen to recording ' + audioN + ' in Google Drive', text: 'Listen in Google Drive' }) : null,
           !asrc && /^demo:/.test(m.url || '') ? el('p', { className: 'muted', text: 'Demo recording no longer in this browser (too big to keep after a reload).' }) : null,
           m.transcript && (!a.text || a.text.indexOf(m.transcript) < 0)
             ? el('p', { className: 'r-transcript', text: 'Original transcript: ' + m.transcript }) : null
@@ -223,19 +241,19 @@
       return out;
     }
     if (a['private']) out.push('_Private: just between us, not for the brand._');
-    if (a.choices && a.choices.length) out.push(a.choices.map(function (c) { return '- ' + (c === 'Other' && a.other ? 'Other: ' + a.other : c); }).join('\n'));
-    if (a.other && (!a.choices || a.choices.indexOf('Other') < 0)) out.push('Other: ' + a.other);
+    if (a.choices && a.choices.length) out.push(a.choices.map(function (c) { return '- ' + (c === 'Other' && a.other ? 'Other: ' + inlineText(a.other) : inlineText(c)); }).join('\n'));
+    if (a.other && (!a.choices || a.choices.indexOf('Other') < 0)) out.push('Other: ' + inlineText(a.other));
     if (typeof a.rating === 'number' && a.rating) out.push('Rating: ' + a.rating + '/5');
-    if (a.text) out.push(a.text.trim());
-    if (a.transcriptOnly) out.push('Transcript: ' + a.transcriptOnly);
+    if (a.text && a.text.trim()) out.push(quote(a.text.trim()));
+    if (a.transcriptOnly) out.push('Transcript:\n' + quote(a.transcriptOnly));
     var audioN = 0, photoN = 0;
     (a.media || []).forEach(function (m) {
-      var link = m.url && !/^demo:/.test(m.url) ? ' ' + m.url : '';
+      var link = webLink(m.url) ? ' ' + webLink(m.url) : '';
       if (m.kind === 'photo') { photoN++; out.push('Photo ' + photoN + ':' + (link || ' (demo photo)')); }
       else {
         audioN++;
         var line = 'Recording ' + audioN + (m.durationSec ? ' (' + fmtDur(m.durationSec) + ')' : '') + (link ? ':' + link : '');
-        if (m.transcript && (!a.text || a.text.indexOf(m.transcript) < 0)) line += '\nOriginal transcript: ' + m.transcript;
+        if (m.transcript && (!a.text || a.text.indexOf(m.transcript) < 0)) line += '\nOriginal transcript:\n' + quote(m.transcript);
         out.push(line);
       }
     });
