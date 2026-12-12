@@ -1,0 +1,1018 @@
+/* Gordon's Corner: Gordon's app (index.html). Plain JS, no build step. */
+(function () {
+  'use strict';
+
+  var api = window.GCApi;
+  var root = document.getElementById('app');
+  var MAX_REC_SEC = 600;   // 10 minutes
+  var WARN_REC_SEC = 540;  // gentle warning at 9 minutes
+
+  /* ---------------- Small helpers ---------------- */
+
+  function el(tag, props, kids) {
+    var node = document.createElement(tag);
+    props = props || {};
+    Object.keys(props).forEach(function (key) {
+      var v = props[key];
+      if (v == null || v === false) return;
+      if (key === 'text') node.textContent = v;
+      else if (key === 'className') node.className = v;
+      else if (key.slice(0, 2) === 'on' && typeof v === 'function') node.addEventListener(key.slice(2), v);
+      else if (key === 'value') node.value = v;
+      else if (key === 'checked') node.checked = !!v;
+      else node.setAttribute(key, v === true ? '' : v);
+    });
+    (kids || []).forEach(function (c) {
+      if (c == null || c === false) return;
+      node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+    });
+    return node;
+  }
+
+  function clone(o) { return o == null ? o : JSON.parse(JSON.stringify(o)); }
+  function nowIso() { return new Date().toISOString(); }
+  function fmtTime(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+  function svgIcon(name) {
+    var paths = {
+      mic: '<path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 0 0-7 0v6A3.5 3.5 0 0 0 12 15Z"/><path d="M18.5 11.5a6.5 6.5 0 0 1-13 0M12 18v3.5M8.5 21.5h7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
+      stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="2"/>',
+      camera: '<path d="M4 8.5A2.5 2.5 0 0 1 6.5 6h1.8l1.4-2h4.6l1.4 2h1.8A2.5 2.5 0 0 1 20 8.5v8a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="12.5" r="3.4" fill="none" stroke="currentColor" stroke-width="1.8"/>'
+    };
+    var span = document.createElement('span');
+    span.className = 'icon';
+    span.setAttribute('aria-hidden', 'true');
+    span.innerHTML = '<svg viewBox="0 0 24 24" width="100%" height="100%" fill="currentColor">' + paths[name] + '</svg>';
+    return span;
+  }
+
+  /* ---------------- Local storage: cache, drafts, pending queue ---------------- */
+
+  function cacheGet(mid) { return api.lsGet('gc_cache_' + mid, {}) || {}; }
+  function cacheSet(mid, qid, answer) {
+    var c = cacheGet(mid);
+    c[qid] = answer;
+    api.lsSet('gc_cache_' + mid, c);
+  }
+  function draftKey(mid, qid) { return 'gc_draft_' + mid + '|' + qid; }
+
+  var pending = api.lsGet('gc_pending', {}) || {};
+  var uploads = []; // in-memory upload queue (best-effort copy in localStorage)
+  var localSrc = {}; // mediaId or localId -> object URL / data URL for this visit
+  var flushing = false, flushAgain = false, lastError = null;
+
+  function persistPending() { api.lsSet('gc_pending', pending); }
+  function persistUploads() {
+    var ok = api.lsSet('gc_uploads', uploads.map(function (u) {
+      return { localId: u.localId, moduleId: u.moduleId, questionId: u.questionId, kind: u.kind,
+        mimeType: u.mimeType, base64: u.base64, durationSec: u.durationSec };
+    }));
+    uploads.forEach(function (u) { u.storedLocally = ok; });
+    return ok;
+  }
+  (function restoreUploads() {
+    var saved = api.lsGet('gc_uploads', []) || [];
+    saved.forEach(function (u) {
+      u.storedLocally = true;
+      if (u.base64) localSrc[u.localId] = 'data:' + u.mimeType + ';base64,' + u.base64;
+      uploads.push(u);
+    });
+  })();
+
+  function cleanForSend(a) {
+    var out = clone(a) || {};
+    if (out.media) {
+      out.media = out.media.filter(function (m) { return m && m.mediaId; }).map(function (m) {
+        var o = { mediaId: m.mediaId, kind: m.kind, url: m.url };
+        if (m.transcript != null) o.transcript = m.transcript;
+        if (m.durationSec != null) o.durationSec = m.durationSec;
+        return o;
+      });
+      if (!out.media.length) delete out.media;
+    }
+    Object.keys(out).forEach(function (key) {
+      if (out[key] === '' || out[key] == null) delete out[key];
+    });
+    return out;
+  }
+
+  function queueSave(mid, qid, answer) {
+    var a = clone(answer) || {};
+    a.updatedAt = nowIso();
+    cacheSet(mid, qid, a);
+    api.lsDel(draftKey(mid, qid));
+    pending[mid + '|' + qid] = { moduleId: mid, questionId: qid, answer: cleanForSend(a) };
+    persistPending();
+    var mod = state.mods[mid];
+    if (mod) mod.answers[qid] = a;
+    setStatus('saving');
+    return flush();
+  }
+
+  function isQueueEmpty() { return !Object.keys(pending).length && !uploads.length; }
+
+  function flush() {
+    if (flushing) { flushAgain = true; return Promise.resolve(); }
+    flushing = true;
+    var keys = Object.keys(pending);
+    var failed = false;
+    var chain = Promise.resolve();
+    keys.forEach(function (key) {
+      chain = chain.then(function () {
+        if (failed || !pending[key]) return;
+        var item = pending[key];
+        return api.saveAnswer(item.moduleId, item.questionId, item.answer).then(function () {
+          if (pending[key] && pending[key].answer.updatedAt === item.answer.updatedAt) {
+            delete pending[key];
+            persistPending();
+          }
+        }, function (err) { failed = true; lastError = err; });
+      });
+    });
+    return chain.then(function () {
+      flushing = false;
+      if (flushAgain) { flushAgain = false; return flush(); }
+      updateStatusFromQueue(failed);
+    });
+  }
+
+  function updateStatusFromQueue(failed) {
+    if (isQueueEmpty()) setStatus(state.q && state.dirty ? '' : 'saved');
+    else if (failed || uploads.some(function (u) { return u.failed; })) setStatus('offline');
+  }
+
+  function retryAll() {
+    uploads.forEach(function (u) { if (!u.busy) processUpload(u); });
+    if (Object.keys(pending).length) flush();
+  }
+  window.addEventListener('online', retryAll);
+  setInterval(function () { if (!isQueueEmpty()) retryAll(); }, 20000);
+
+  /* ---------------- Uploads (audio + photos) ---------------- */
+
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve(String(r.result).split(',')[1] || ''); };
+      r.onerror = function () { reject(r.error); };
+      r.readAsDataURL(blob);
+    });
+  }
+
+  function enqueueUpload(u) {
+    uploads.push(u);
+    persistUploads();
+    processUpload(u);
+  }
+
+  function processUpload(u) {
+    if (u.busy) return;
+    u.busy = true;
+    u.failed = false;
+    setStatus('saving');
+    refreshUploadUi();
+    api.uploadMedia(u).then(function (res) {
+      u.busy = false;
+      uploads = uploads.filter(function (x) { return x !== u; });
+      persistUploads();
+      applyUpload(u, res);
+    }, function (err) {
+      u.busy = false;
+      u.failed = true;
+      lastError = err;
+      setStatus('offline');
+      refreshUploadUi();
+    });
+  }
+
+  function applyUpload(u, res) {
+    var media = { mediaId: res.mediaId, kind: u.kind, url: res.url };
+    if (u.kind === 'audio') {
+      media.transcript = res.transcript || '';
+      media.durationSec = u.durationSec;
+    }
+    if (localSrc[u.localId]) localSrc[res.mediaId] = localSrc[u.localId];
+    var onScreen = state.q && state.mid === u.moduleId && state.q.id === u.questionId;
+    var a;
+    if (onScreen) a = state.draft;
+    else {
+      var mod = state.mods[u.moduleId];
+      a = clone((mod && mod.answers[u.questionId]) || cacheGet(u.moduleId)[u.questionId]) || {};
+    }
+    a.media = a.media || [];
+    var idx = -1;
+    a.media.forEach(function (m, i) { if (m.localId === u.localId) idx = i; });
+    if (idx >= 0) a.media[idx] = media; else a.media.push(media);
+    if (u.kind === 'audio' && media.transcript) {
+      a.text = a.text && a.text.trim() ? a.text.replace(/\s+$/, '') + '\n\n' + media.transcript : media.transcript;
+    }
+    if (u.kind === 'audio' && !media.transcript) u.noTranscript = true;
+    if (onScreen && state.q['private'] && a['private'] == null) a['private'] = true;
+    queueSave(u.moduleId, u.questionId, a);
+    if (onScreen) {
+      state.dirty = false;
+      state.lastNoTranscript = u.kind === 'audio' && !media.transcript;
+      renderAnswerArea();
+    }
+  }
+
+  function uploadsFor(mid, qid) {
+    return uploads.filter(function (u) { return u.moduleId === mid && u.questionId === qid; });
+  }
+
+  /* ---------------- Save status line ---------------- */
+
+  var statusNode = null;
+  var statusTimer = null;
+  function setStatus(kind) {
+    state.status = kind;
+    if (!statusNode) return;
+    clearTimeout(statusTimer);
+    statusNode.className = 'save-status is-' + kind;
+    if (kind === 'saving') {
+      statusTimer = setTimeout(function () { statusNode.textContent = 'Saving…'; }, 250);
+    } else if (kind === 'saved') statusNode.textContent = 'Saved ✓';
+    else if (kind === 'offline') {
+      statusNode.textContent = (lastError && lastError.server && !lastError.offline)
+        ? 'Not saved yet, we’ll keep trying. (' + lastError.message + ')'
+        : 'Not saved yet, we’ll keep trying.';
+    } else statusNode.textContent = '';
+  }
+
+  /* ---------------- State + routing ---------------- */
+
+  var state = {
+    mods: {},      // moduleId -> { module, answers, flat }
+    mid: null, idx: -1, q: null, draft: null, dirty: false, status: ''
+  };
+
+  function parseHash() {
+    var h = (window.location.hash || '').replace(/^#\/?/, '');
+    var parts = h.split('/').filter(Boolean).map(decodeURIComponent);
+    if (parts[0] === 'm' && parts[1]) {
+      if (parts[2] === 'q') return { view: 'question', mid: parts[1], idx: Math.max(0, (parseInt(parts[3], 10) || 1) - 1) };
+      if (parts[2] === 'done') return { view: 'done', mid: parts[1] };
+      return { view: 'intro', mid: parts[1] };
+    }
+    return { view: 'home' };
+  }
+  function go(hash) {
+    if (window.location.hash === hash) route();
+    else window.location.hash = hash;
+  }
+  function qHash(mid, idx) { return '#/m/' + encodeURIComponent(mid) + '/q/' + (idx + 1); }
+
+  window.addEventListener('hashchange', route);
+
+  function route() {
+    leaveQuestion();
+    var r = parseHash();
+    window.scrollTo(0, 0);
+    if (!api.hasKey()) return renderNoKey();
+    if (r.view === 'home') return renderHome();
+    loadModule(r.mid).then(function (mod) {
+      if (r.view === 'intro') renderIntro(mod);
+      else if (r.view === 'done') renderDone(mod);
+      else {
+        var idx = Math.min(r.idx, mod.flat.length - 1);
+        renderQuestion(mod, idx);
+      }
+    }, function (err) { renderError(err, true); });
+  }
+
+  function loadModule(mid) {
+    if (state.mods[mid]) return Promise.resolve(state.mods[mid]);
+    renderLoading();
+    return api.getModule(mid).then(function (res) {
+      api.lsSet('gc_mod_' + mid, res.module);
+      return buildMod(res.module, res.answers || {});
+    }, function (err) {
+      var cached = api.lsGet('gc_mod_' + mid, null);
+      if (err.offline && cached) { setStatus('offline'); return buildMod(cached, {}); }
+      throw err;
+    });
+  }
+
+  function buildMod(module, serverAnswers) {
+    var local = cacheGet(module.id);
+    var answers = {};
+    Object.keys(serverAnswers).forEach(function (qid) { answers[qid] = serverAnswers[qid]; });
+    Object.keys(local).forEach(function (qid) {
+      var s = answers[qid], l = local[qid];
+      var isPending = !!pending[module.id + '|' + qid];
+      if (!s || isPending || (l.updatedAt && s.updatedAt && l.updatedAt > s.updatedAt)) answers[qid] = l;
+    });
+    var mod = { module: module, answers: answers, flat: api.allQuestions(module) };
+    state.mods[module.id] = mod;
+    return mod;
+  }
+
+  /* ---------------- Shell pieces ---------------- */
+
+  function clear() {
+    root.innerHTML = '';
+    statusNode = null;
+  }
+  function focusHeading() {
+    var h = root.querySelector('h1');
+    if (h) { h.setAttribute('tabindex', '-1'); try { h.focus({ preventScroll: true }); } catch (e) { h.focus(); } }
+  }
+  function topbar(showHome, title) {
+    return el('div', { className: 'topbar' }, [
+      showHome ? el('a', { className: 'home-link', href: '#/', 'aria-label': 'Back to the home screen' }, ['‹ Home']) : el('span', { className: 'brand', text: 'Gordon’s Corner' }),
+      title ? el('span', { className: 'topbar-title', text: title }) : null
+    ]);
+  }
+
+  function renderLoading() {
+    clear();
+    root.appendChild(el('div', { className: 'screen center' }, [
+      el('p', { className: 'loading', role: 'status', text: 'Just a moment…' })
+    ]));
+  }
+
+  function renderNoKey() {
+    clear();
+    root.appendChild(el('div', { className: 'screen center' }, [
+      el('h1', { className: 'title', text: 'G’day' }),
+      el('p', { className: 'lead', text: 'This link isn’t quite right. Please open the link Jasper sent you, or ask him to send it again.' })
+    ]));
+  }
+
+  function renderError(err, offerHome) {
+    if (err && err.notAllowed) return renderNoKey();
+    clear();
+    var offline = err && err.offline;
+    root.appendChild(el('div', { className: 'screen center' }, [
+      el('h1', { className: 'title', text: offline ? 'No internet just now' : 'Sorry, something went wrong' }),
+      el('p', { className: 'lead', text: offline
+        ? 'It looks like this device isn’t connected. Check the Wi-Fi, then try again.'
+        : ((err && err.message) || 'Please try again in a moment.') }),
+      el('div', { className: 'stack' }, [
+        el('button', { className: 'btn btn-primary', type: 'button', onclick: function () { route(); }, text: 'Try again' }),
+        offerHome ? el('a', { className: 'btn btn-secondary', href: '#/', text: 'Back to home' }) : null
+      ])
+    ]));
+    focusHeading();
+  }
+
+  /* ---------------- Home ---------------- */
+
+  function renderHome() {
+    renderLoading();
+    state.mods = {};
+    api.listModules().then(function (res) {
+      clear();
+      var mods = res.modules || [];
+      var hour = new Date().getHours();
+      var hello = hour < 12 ? 'Good morning, Gordon' : (hour < 17 ? 'G’day, Gordon' : 'Good evening, Gordon');
+      var list = el('div', { className: 'cards' });
+      mods.forEach(function (m) { list.appendChild(moduleCard(m)); });
+      root.appendChild(el('div', { className: 'screen' }, [
+        topbar(false),
+        el('h1', { className: 'title', text: hello }),
+        el('p', { className: 'lead', text: 'Pick a topic below. Everything saves as you go, so you can stop any time and come back later.' }),
+        mods.length ? list : el('p', { className: 'card-empty', text: 'Nothing to answer just now. Jasper will let you know when there’s something new.' }),
+        statusNode = el('p', { className: 'save-status', role: 'status', 'aria-live': 'polite' })
+      ]));
+      if (!isQueueEmpty()) { setStatus('saving'); retryAll(); }
+      focusHeading();
+    }, function (err) { renderError(err, false); });
+  }
+
+  function moduleCard(m) {
+    var total = m.questionCount || 0;
+    var done = Math.min(total, m.answeredCount || 0);
+    var pct = total ? Math.round(done / total * 100) : 0;
+    var pos = api.lsGet('gc_pos_' + m.id, null);
+    var label = done === 0 && pos == null ? 'Start' : (done >= total ? 'See my answers' : 'Carry on');
+    return el('a', { className: 'card', href: '#/m/' + encodeURIComponent(m.id),
+      'aria-label': m.title + '. ' + done + ' of ' + total + ' answered. ' + label }, [
+      el('div', { className: 'card-head' }, [
+        el('h2', { className: 'card-title', text: m.title }),
+        m.status && m.status !== 'live' ? el('span', { className: 'tag', text: m.status === 'draft' ? 'Draft' : 'Closed' }) : null
+      ]),
+      el('div', { className: 'progress', 'aria-hidden': 'true' }, [el('div', { className: 'progress-fill', style: 'width:' + pct + '%' })]),
+      el('div', { className: 'card-foot' }, [
+        el('span', { className: 'card-count', text: done >= total && total ? 'All ' + total + ' answered ✓' : done + ' of ' + total + ' answered' }),
+        el('span', { className: 'card-cta', text: label + ' ›' })
+      ])
+    ]);
+  }
+
+  /* ---------------- Intro ---------------- */
+
+  function firstOpenIndex(mod) {
+    for (var i = 0; i < mod.flat.length; i++) {
+      var a = mod.answers[mod.flat[i].q.id];
+      if (!api.hasContent(a) && !(a && a.skipped)) return i;
+    }
+    return 0;
+  }
+
+  function renderIntro(mod) {
+    clear();
+    var m = mod.module;
+    var pos = api.lsGet('gc_pos_' + m.id, null);
+    var answered = mod.flat.filter(function (x) { return api.hasContent(mod.answers[x.q.id]); }).length;
+    var started = pos != null || answered > 0;
+    var resumeIdx = pos != null ? Math.min(pos, mod.flat.length - 1) : firstOpenIndex(mod);
+    root.appendChild(el('div', { className: 'screen' }, [
+      topbar(true),
+      el('p', { className: 'eyebrow', text: mod.flat.length + ' questions' + (answered ? ', ' + answered + ' answered so far' : '') }),
+      el('h1', { className: 'title', text: m.title }),
+      el('p', { className: 'intro-text', text: m.intro || '' }),
+      el('div', { className: 'stack' }, [
+        el('a', { className: 'btn btn-primary', href: qHash(m.id, started ? resumeIdx : 0),
+          text: started ? 'Carry on where I left off' : 'Let’s start' }),
+        started ? el('a', { className: 'btn btn-secondary', href: qHash(m.id, 0), text: 'Start from the first question' }) : null
+      ])
+    ]));
+    focusHeading();
+  }
+
+  /* ---------------- Question screen ---------------- */
+
+  var answerArea = null;
+
+  function leaveQuestion() {
+    if (rec && rec.mr && rec.mr.state === 'recording') stopRecording();
+    stopPlayback();
+    if (state.q && state.dirty) commit();
+    state.q = null;
+    state.draft = null;
+    state.dirty = false;
+    answerArea = null;
+  }
+
+  function commit() {
+    if (!state.q) return;
+    var d = state.draft;
+    if (state.q['private'] && d['private'] == null) d['private'] = true;
+    if (api.hasContent(d)) delete d.skipped;
+    queueSave(state.mid, state.q.id, d);
+    state.dirty = false;
+  }
+
+  function markDirty() {
+    state.dirty = true;
+    var d = clone(state.draft);
+    d.updatedAt = nowIso();
+    api.lsSet(draftKey(state.mid, state.q.id), d);
+    if (state.status === 'saved') setStatus('');
+  }
+
+  function renderQuestion(mod, idx) {
+    clear();
+    var m = mod.module;
+    var item = mod.flat[idx];
+    var q = item.q;
+    state.mid = m.id; state.idx = idx; state.q = q; state.lastNoTranscript = false; state.micProblem = null;
+    api.lsSet('gc_pos_' + m.id, idx);
+
+    var saved = mod.answers[q.id];
+    var draft = api.lsGet(draftKey(m.id, q.id), null);
+    if (draft && (!saved || !saved.updatedAt || draft.updatedAt > saved.updatedAt)) {
+      state.draft = draft; state.dirty = true;
+    } else {
+      state.draft = clone(saved) || {};
+      state.dirty = false;
+    }
+    // Recordings still uploading from an earlier visit show as pending.
+    uploadsFor(m.id, q.id).forEach(function (u) {
+      state.draft.media = state.draft.media || [];
+      if (!state.draft.media.some(function (x) { return x.localId === u.localId; })) {
+        state.draft.media.push({ localId: u.localId, kind: u.kind, durationSec: u.durationSec, pending: true });
+      }
+    });
+
+    var total = mod.flat.length;
+    var pct = Math.round((idx + 1) / total * 100);
+    var isLast = idx === total - 1;
+
+    answerArea = el('div', { className: 'answer-area' });
+
+    var screen = el('div', { className: 'screen question-screen' }, [
+      topbar(true, m.title),
+      el('div', { className: 'q-progress' }, [
+        el('span', { className: 'q-count', text: 'Question ' + (idx + 1) + ' of ' + total }),
+        el('div', { className: 'progress', role: 'progressbar', 'aria-label': 'Progress through ' + m.title,
+          'aria-valuemin': '0', 'aria-valuemax': String(total), 'aria-valuenow': String(idx + 1) }, [
+          el('div', { className: 'progress-fill', style: 'width:' + pct + '%' })
+        ])
+      ]),
+      el('p', { className: 'eyebrow', text: item.section.title }),
+      item.section.note ? el('p', { className: 'section-note', text: item.section.note }) : null,
+      el('h1', { className: 'prompt', text: q.prompt }),
+      q.help ? el('p', { className: 'help', text: q.help }) : null,
+      saved && saved.skipped && !api.hasContent(saved) ? el('p', { className: 'skipped-note', text: 'You skipped this one earlier. You can answer it now if you like, or just tap Next.' }) : null,
+      answerArea,
+      q['private'] ? privateSwitch() : null,
+      statusNode = el('p', { className: 'save-status', role: 'status', 'aria-live': 'polite' }),
+      el('div', { className: 'nav' }, [
+        el('button', { className: 'btn btn-secondary', type: 'button', 'aria-label': idx === 0 ? 'Back to the introduction' : 'Back to the previous question',
+          onclick: function () { go(idx === 0 ? '#/m/' + encodeURIComponent(m.id) : qHash(m.id, idx - 1)); }, text: '‹ Back' }),
+        el('button', { className: 'btn btn-primary', type: 'button', id: 'next-btn',
+          'aria-label': isLast ? 'Finish this topic' : 'Save and go to the next question',
+          onclick: function () { next(mod, idx); }, text: isLast ? 'Finish' : 'Next ›' })
+      ]),
+      el('button', { className: 'link-btn skip', type: 'button', onclick: function () { skip(mod, idx); }, text: 'Skip for now' })
+    ]);
+    root.appendChild(screen);
+    renderAnswerArea();
+    if (state.status === 'offline' || !isQueueEmpty()) setStatus(state.status === 'offline' ? 'offline' : 'saving');
+    else if (state.status === 'saved') setStatus('saved');
+    focusHeading();
+  }
+
+  function next(mod, idx) {
+    if (rec && rec.mr && rec.mr.state === 'recording') stopRecording();
+    var last = idx >= mod.flat.length - 1;
+    go(last ? '#/m/' + encodeURIComponent(mod.module.id) + '/done' : qHash(mod.module.id, idx + 1));
+  }
+
+  function skip(mod, idx) {
+    if (rec && rec.mr && rec.mr.state === 'recording') stopRecording();
+    if (!api.hasContent(state.draft) && !uploadsFor(state.mid, state.q.id).length) {
+      var a = { skipped: true };
+      if (state.q['private']) a['private'] = state.draft['private'] == null ? true : state.draft['private'];
+      queueSave(state.mid, state.q.id, a);
+      state.dirty = false;
+    }
+    next(mod, idx);
+  }
+
+  function privateSwitch() {
+    var on = state.draft['private'] == null ? true : !!state.draft['private'];
+    var btn = el('button', { className: 'switch', type: 'button', role: 'switch', 'aria-checked': on ? 'true' : 'false',
+      id: 'private-switch', 'aria-labelledby': 'private-label' }, [el('span', { className: 'switch-knob', 'aria-hidden': 'true' })]);
+    btn.addEventListener('click', function () {
+      var cur = btn.getAttribute('aria-checked') === 'true';
+      btn.setAttribute('aria-checked', cur ? 'false' : 'true');
+      state.draft['private'] = !cur;
+      if (api.hasContent(state.draft) || state.draft.skipped) commit(); else markDirty();
+    });
+    return el('div', { className: 'private-row' }, [
+      el('label', { className: 'private-label', id: 'private-label', 'for': 'private-switch', text: 'Keep this just between us (not for the brand)' }),
+      btn
+    ]);
+  }
+
+  function renderAnswerArea() {
+    if (!answerArea || !state.q) return;
+    var q = state.q;
+    var active = document.activeElement;
+    var focusId = active && active.id && answerArea.contains(active) ? active.id : null;
+    answerArea.innerHTML = '';
+    var t = q.type;
+    if (t === 'talk') answerArea.appendChild(talkUi());
+    else if (t === 'text') answerArea.appendChild(textUi(false));
+    else if (t === 'longtext') answerArea.appendChild(textUi(true));
+    else if (t === 'single' || t === 'multi') answerArea.appendChild(choiceUi(q, t === 'multi'));
+    else if (t === 'rating') answerArea.appendChild(ratingUi(q));
+    else if (t === 'photo') answerArea.appendChild(photoUi());
+    else if (t === 'react') answerArea.appendChild(reactUi(q));
+    else answerArea.appendChild(textUi(true));
+    if (focusId) { var f = document.getElementById(focusId); if (f) f.focus(); }
+  }
+
+  /* ----- text ----- */
+
+  function textUi(long, label) {
+    var id = 'answer-text';
+    var input = el(long ? 'textarea' : 'input', {
+      id: id, className: long ? 'field field-long' : 'field', value: state.draft.text || '',
+      rows: long ? '6' : null, type: long ? null : 'text', autocomplete: 'off',
+      'aria-label': label || 'Your answer'
+    });
+    input.addEventListener('input', function () { state.draft.text = input.value; markDirty(); });
+    if (!long) input.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); document.getElementById('next-btn').click(); } });
+    return el('div', { className: 'field-wrap' }, [
+      label ? el('label', { className: 'field-label', 'for': id, text: label }) : null,
+      input,
+      el('p', { className: 'tip', text: 'Tip: you can tap the microphone on your keyboard to speak instead of typing.' })
+    ]);
+  }
+
+  /* ----- single / multi ----- */
+
+  function choiceUi(q, multi) {
+    var d = state.draft;
+    d.choices = d.choices || [];
+    var name = 'opt-' + q.id;
+    var group = el('div', { className: 'options', role: multi ? 'group' : 'radiogroup', 'aria-label': q.prompt });
+    var opts = (q.options || []).slice();
+    var otherLabel = 'Other';
+    opts.forEach(function (o, i) { group.appendChild(optionRow(name, i, o, multi, d.choices.indexOf(o) >= 0)); });
+    var otherInput = null;
+    if (q.other) {
+      var otherChecked = d.choices.indexOf(otherLabel) >= 0 || !!(d.other && d.other.trim());
+      group.appendChild(optionRow(name, 'other', otherLabel, multi, otherChecked));
+      otherInput = el('input', { id: 'other-text', className: 'field other-field', type: 'text', value: d.other || '',
+        placeholder: 'Tell us what else', 'aria-label': 'Other: tell us what else' });
+      otherInput.addEventListener('input', function () {
+        d.other = otherInput.value;
+        var box = document.getElementById(name + '-other');
+        if (otherInput.value.trim() && box && !box.checked) { box.checked = true; syncChoices(); }
+        markDirty();
+      });
+      otherInput.addEventListener('blur', function () { if (state.dirty) commit(); });
+      group.appendChild(otherInput);
+    }
+    function syncChoices() {
+      var picked = [];
+      opts.forEach(function (o, i) { if (document.getElementById(name + '-' + i).checked) picked.push(o); });
+      var ob = q.other ? document.getElementById(name + '-other') : null;
+      if (ob && ob.checked) picked.push(otherLabel);
+      d.choices = picked;
+      if (ob && !ob.checked && !multi) { /* other text kept but not selected */ }
+      Array.prototype.forEach.call(group.querySelectorAll('.option'), function (lab) {
+        lab.classList.toggle('is-on', lab.querySelector('input').checked);
+      });
+    }
+    group.addEventListener('change', function (e) {
+      syncChoices();
+      if (e.target && e.target.id === name + '-other' && e.target.checked && otherInput) otherInput.focus();
+      commit(); // choices save on change
+    });
+    return el('div', {}, [multi ? el('p', { className: 'tip tip-top', text: 'Tick as many as you like.' }) : null, group]);
+  }
+
+  function optionRow(name, i, label, multi, checked) {
+    var id = name + '-' + i;
+    var input = el('input', { type: multi ? 'checkbox' : 'radio', name: name, id: id, value: label, checked: checked });
+    return el('label', { className: 'option' + (checked ? ' is-on' : ''), 'for': id }, [
+      input,
+      el('span', { className: 'option-mark', 'aria-hidden': 'true' }),
+      el('span', { className: 'option-text', text: label })
+    ]);
+  }
+
+  /* ----- rating ----- */
+
+  function ratingUi(q) {
+    var d = state.draft;
+    var labels = q.labels || ['Not for me', 'Love it'];
+    var name = 'rate-' + q.id;
+    var row = el('div', { className: 'rating', role: 'radiogroup', 'aria-label': q.prompt });
+    for (var i = 1; i <= 5; i++) {
+      var id = name + '-' + i;
+      var aria = i + ' out of 5' + (i === 1 ? ', ' + labels[0] : '') + (i === 5 ? ', ' + labels[labels.length - 1] : '');
+      row.appendChild(el('label', { className: 'rate' + (d.rating === i ? ' is-on' : ''), 'for': id }, [
+        el('input', { type: 'radio', name: name, id: id, value: String(i), checked: d.rating === i, 'aria-label': aria }),
+        el('span', { text: String(i), 'aria-hidden': 'true' })
+      ]));
+    }
+    row.addEventListener('change', function (e) {
+      d.rating = parseInt(e.target.value, 10);
+      Array.prototype.forEach.call(row.querySelectorAll('.rate'), function (lab) {
+        lab.classList.toggle('is-on', lab.querySelector('input').checked);
+      });
+      commit();
+    });
+    return el('div', {}, [row, el('div', { className: 'rating-labels', 'aria-hidden': 'true' }, [
+      el('span', { text: labels[0] }), el('span', { text: labels[labels.length - 1] })
+    ])]);
+  }
+
+  /* ----- photo ----- */
+
+  function resizeImage(file) {
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var max = 1600;
+        var w = img.naturalWidth, h = img.naturalHeight;
+        var scale = Math.min(1, max / Math.max(w, h));
+        var cw = Math.round(w * scale), ch = Math.round(h * scale);
+        var canvas = document.createElement('canvas');
+        canvas.width = cw; canvas.height = ch;
+        var ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, cw, ch);
+        ctx.drawImage(img, 0, 0, cw, ch);
+        URL.revokeObjectURL(url);
+        resolve(canvas.toDataURL('image/jpeg', 0.85));
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('That file doesn’t look like a photo.')); };
+      img.src = url;
+    });
+  }
+
+  function photoUi() {
+    var d = state.draft;
+    d.media = d.media || [];
+    var photos = d.media.filter(function (m) { return m.kind === 'photo'; });
+    var input = el('input', { type: 'file', accept: 'image/*', multiple: true, id: 'photo-input', className: 'visually-hidden', tabindex: '-1', 'aria-hidden': 'true' });
+    var msg = el('p', { className: 'help', role: 'status' });
+    input.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      input.value = '';
+      var chain = Promise.resolve();
+      files.forEach(function (file) {
+        chain = chain.then(function () { return resizeImage(file); }).then(function (dataUrl) {
+          var localId = 'local-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+          localSrc[localId] = dataUrl;
+          state.draft.media = state.draft.media || [];
+          state.draft.media.push({ localId: localId, kind: 'photo', pending: true });
+          renderAnswerArea();
+          enqueueUpload({ localId: localId, moduleId: state.mid, questionId: state.q.id, kind: 'photo',
+            mimeType: 'image/jpeg', base64: dataUrl.split(',')[1] });
+        }, function (err) { msg.textContent = err.message; });
+      });
+    });
+    var thumbs = el('div', { className: 'thumbs' });
+    photos.forEach(function (p, i) {
+      var src = localSrc[p.mediaId] || localSrc[p.localId] || api.playableSrc(p);
+      var u = p.localId ? uploads.filter(function (x) { return x.localId === p.localId; })[0] : null;
+      thumbs.appendChild(el('figure', { className: 'thumb' }, [
+        src ? el('img', { src: src, alt: 'Your photo ' + (i + 1) }) : el('div', { className: 'thumb-placeholder', text: 'Photo ' + (i + 1) + ' saved' }),
+        p.pending ? el('figcaption', { text: u && u.failed ? 'Not sent yet' : 'Sending…' }) : null,
+        !p.pending ? el('button', { type: 'button', className: 'thumb-remove', 'aria-label': 'Remove photo ' + (i + 1),
+          onclick: function () {
+            state.draft.media = state.draft.media.filter(function (x) { return x !== p; });
+            commit(); renderAnswerArea();
+          }, text: '×' }) : null
+      ]));
+    });
+    var label = el('label', { className: 'btn btn-big-photo', 'for': 'photo-input', role: 'button', tabindex: '0',
+      'aria-label': photos.length ? 'Add another photo' : 'Add a photo' }, [svgIcon('camera'), photos.length ? 'Add another photo' : 'Add a photo']);
+    label.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); input.click(); } });
+    return el('div', {}, [
+      input, label, msg,
+      photos.length ? thumbs : null,
+      textUi(true, 'Anything to add? (for example, the wine’s name)')
+    ]);
+  }
+
+  /* ----- react ----- */
+
+  function reactUi(q) {
+    var imgs = q.images || (q.image ? [q.image] : []);
+    var gallery = el('div', { className: 'react-images' });
+    imgs.forEach(function (src, i) {
+      gallery.appendChild(el('img', { src: src, alt: 'Picture ' + (i + 1) + ' to react to', loading: 'lazy' }));
+    });
+    var pick = q.options && q.options.length ? choiceUi(q, false) : ratingUi(q);
+    return el('div', {}, [gallery, pick, el('h2', { className: 'sub-prompt', text: 'Why? Tell us a bit more.' }), talkUi()]);
+  }
+
+  /* ----- talk ----- */
+
+  var rec = null; // current recording
+
+  function pickMime() {
+    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+    var ua = navigator.userAgent;
+    var appleWebKit = /AppleWebKit/.test(ua) && !/Chrome|Chromium|Android|Edg\//.test(ua);
+    var order = appleWebKit
+      ? ['audio/mp4', 'audio/mp4;codecs=mp4a.40.2', 'audio/aac', 'audio/webm;codecs=opus', 'audio/webm']
+      : ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+    for (var i = 0; i < order.length; i++) if (MediaRecorder.isTypeSupported(order[i])) return order[i];
+    return '';
+  }
+
+  function startRecording(mode) {
+    // Must be called straight from the tap (iPhone Safari needs this).
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+      state.micProblem = 'unsupported';
+      renderAnswerArea();
+      return;
+    }
+    var mid = state.mid, qid = state.q.id;
+    var p;
+    try { p = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
+    catch (e) { p = Promise.reject(e); }
+    rec = { starting: true, mode: mode, mid: mid, qid: qid };
+    renderAnswerArea();
+    p.then(function (stream) {
+      if (!rec || rec.mid !== mid || rec.qid !== qid || !state.q || state.q.id !== qid) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        return;
+      }
+      var mime = pickMime();
+      var mr;
+      try { mr = mime ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 64000 }) : new MediaRecorder(stream); }
+      catch (e) { mr = new MediaRecorder(stream); }
+      rec.mr = mr; rec.stream = stream; rec.chunks = []; rec.mime = mr.mimeType || mime || 'audio/mp4';
+      rec.start = Date.now(); rec.starting = false; rec.warned = false;
+      var thisRec = rec;
+      mr.ondataavailable = function (e) { if (e.data && e.data.size) thisRec.chunks.push(e.data); };
+      mr.onstop = function () { finishRecording(thisRec); };
+      mr.start(1000);
+      state.micProblem = null;
+      rec.timer = setInterval(tick, 500);
+      renderAnswerArea();
+    }).catch(function (err) {
+      rec = null;
+      var n = err && err.name;
+      state.micProblem = (n === 'NotAllowedError' || n === 'SecurityError' || n === 'PermissionDeniedError') ? 'denied'
+        : (n === 'NotFoundError' || n === 'DevicesNotFoundError') ? 'nomic' : 'other';
+      renderAnswerArea();
+    });
+  }
+
+  function tick() {
+    if (!rec || !rec.start) return;
+    var sec = (Date.now() - rec.start) / 1000;
+    var t = document.getElementById('rec-timer');
+    if (t) t.textContent = fmtTime(sec);
+    if (sec >= WARN_REC_SEC && !rec.warned) {
+      rec.warned = true;
+      var w = document.getElementById('rec-warning');
+      if (w) w.textContent = 'About a minute left on this recording. Tap to stop, then use “Add more” to keep going.';
+    }
+    if (sec >= MAX_REC_SEC) stopRecording();
+  }
+
+  function stopRecording() {
+    if (!rec || !rec.mr) { rec = null; return; }
+    clearInterval(rec.timer);
+    rec.durationSec = Math.round((Date.now() - rec.start) / 1000);
+    try { if (rec.mr.state !== 'inactive') rec.mr.stop(); } catch (e) { finishRecording(rec); }
+    if (rec.stream) rec.stream.getTracks().forEach(function (t) { t.stop(); });
+    rec.stopped = true;
+  }
+
+  function finishRecording(r) {
+    if (r.finished) return;
+    r.finished = true;
+    if (rec === r) rec = null;
+    var blob = new Blob(r.chunks || [], { type: (r.mime || 'audio/mp4').split(';')[0] });
+    if (!blob.size) { renderAnswerArea(); return; }
+    var localId = 'local-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    localSrc[localId] = URL.createObjectURL(blob);
+    var placeholder = { localId: localId, kind: 'audio', durationSec: r.durationSec, pending: true };
+    var onScreen = state.q && state.mid === r.mid && state.q.id === r.qid;
+    var target = onScreen ? state.draft : (clone(cacheGet(r.mid)[r.qid]) || {});
+    target.media = target.media || [];
+    if (r.mode === 'replace') {
+      target.media = target.media.filter(function (m) { return m.kind !== 'audio'; });
+      target.text = '';
+    }
+    target.media.push(placeholder);
+    if (onScreen) { markDirty(); renderAnswerArea(); }
+    else {
+      cacheSet(r.mid, r.qid, target);
+      if (state.mods[r.mid]) state.mods[r.mid].answers[r.qid] = target;
+    }
+    blobToBase64(blob).then(function (b64) {
+      enqueueUpload({ localId: localId, moduleId: r.mid, questionId: r.qid, kind: 'audio',
+        mimeType: blob.type || 'audio/mp4', base64: b64, durationSec: r.durationSec });
+    });
+  }
+
+  var player = null;
+  function stopPlayback() {
+    if (player) { player.pause(); player.onended = null; player = null; }
+    var b = document.getElementById('listen-btn');
+    if (b) b.textContent = 'Listen back';
+  }
+  function playAll(srcs, btn) {
+    if (player) { stopPlayback(); return; }
+    var i = 0;
+    player = new Audio();
+    player.setAttribute('playsinline', '');
+    btn.textContent = 'Stop listening';
+    function playNext() {
+      if (!player) return;
+      if (i >= srcs.length) { stopPlayback(); return; }
+      player.src = srcs[i++];
+      player.play().catch(function () { stopPlayback(); });
+    }
+    player.onended = playNext;
+    playNext();
+  }
+
+  function micHelp(kind) {
+    var lines;
+    if (kind === 'denied') {
+      lines = ['The microphone is switched off for this page. That’s easy to fix:',
+        'iPhone or iPad: tap “aA” next to the web address, then Website Settings, then set Microphone to Allow. Then tap “Tap to talk” again.',
+        'Android: tap the little icon left of the web address, then Permissions, and turn on Microphone.',
+        'Or just type your answer in the box below. That works perfectly well too.'];
+    } else if (kind === 'nomic') {
+      lines = ['We couldn’t find a microphone on this device. Please type your answer in the box below instead.'];
+    } else if (kind === 'unsupported') {
+      lines = ['Recording doesn’t work in this browser. Please type your answer in the box below, or open the link in Safari (iPhone/iPad) or Chrome (Android).'];
+    } else {
+      lines = ['The microphone didn’t start. Please try again, or type your answer in the box below.'];
+    }
+    return el('div', { className: 'mic-help', role: 'alert' }, lines.map(function (l) { return el('p', { text: l }); }));
+  }
+
+  function talkUi() {
+    var d = state.draft;
+    var audios = (d.media || []).filter(function (m) { return m.kind === 'audio'; });
+    var pendingAudio = audios.filter(function (m) { return m.pending; });
+    var myUploads = uploadsFor(state.mid, state.q.id).filter(function (u) { return u.kind === 'audio'; });
+    var failed = myUploads.some(function (u) { return u.failed; });
+    var recording = rec && rec.qid === state.q.id && rec.mid === state.mid;
+    var wrap = el('div', { className: 'talk' });
+
+    if (recording) {
+      var stopBtn = el('button', { type: 'button', className: 'talk-btn is-recording', id: 'talk-btn',
+        'aria-label': 'Recording. Tap to stop', onclick: function () { stopRecording(); } }, [
+        svgIcon('stop'), el('span', { className: 'talk-label', text: rec.starting ? 'Starting…' : 'Tap to stop' })
+      ]);
+      wrap.appendChild(el('div', { className: 'talk-center' }, [
+        stopBtn,
+        el('p', { className: 'rec-timer', id: 'rec-timer', 'aria-live': 'off', text: fmtTime(rec.start ? (Date.now() - rec.start) / 1000 : 0) }),
+        el('p', { className: 'rec-hint', text: rec.starting ? 'If asked, tap “Allow” for the microphone.' : 'I’m listening. Take your time.' }),
+        el('p', { className: 'rec-warning', id: 'rec-warning', role: 'status' })
+      ]));
+      return wrap;
+    }
+
+    if (!audios.length) {
+      wrap.appendChild(el('div', { className: 'talk-center' }, [
+        el('button', { type: 'button', className: 'talk-btn', id: 'talk-btn', 'aria-label': 'Tap to talk. Starts recording your answer',
+          onclick: function () { startRecording('append'); } }, [svgIcon('mic'), el('span', { className: 'talk-label', text: 'Tap to talk' })]),
+        el('p', { className: 'rec-hint', text: 'Tap once, talk as long as you like (up to 10 minutes), then tap again to stop.' })
+      ]));
+    } else {
+      var list = el('ul', { className: 'rec-list', 'aria-label': 'Your recordings' });
+      audios.forEach(function (a, i) {
+        list.appendChild(el('li', {}, [
+          el('span', { className: 'rec-dot', 'aria-hidden': 'true' }),
+          'Recording ' + (i + 1) + (a.durationSec ? ' · ' + fmtTime(a.durationSec) : '') + (a.pending ? (failed ? ' · not sent yet' : ' · sending…') : ' · saved')
+        ]));
+      });
+      wrap.appendChild(list);
+      if (pendingAudio.length && !failed) {
+        wrap.appendChild(el('p', { className: 'writing', role: 'status' }, [el('span', { className: 'spinner', 'aria-hidden': 'true' }), 'Writing out your words…']));
+      } else if (failed) {
+        var safe = myUploads.every(function (u) { return u.storedLocally; });
+        wrap.appendChild(el('p', { className: 'warn-box', role: 'status', text: 'Not saved yet, we’ll keep trying. ' +
+          (safe ? 'Your recording is kept safely on this device.' : 'Please keep this page open until it says Saved.') }));
+      } else if (state.lastNoTranscript) {
+        wrap.appendChild(el('p', { className: 'help', text: 'Your recording is saved. We couldn’t write out the words this time, and that’s fine: Jasper can listen to it.' }));
+      }
+      var srcs = audios.map(function (a) { return localSrc[a.mediaId] || localSrc[a.localId] || api.playableSrc(a); }).filter(Boolean);
+      var actions = el('div', { className: 'talk-actions' }, [
+        srcs.length ? el('button', { type: 'button', className: 'btn btn-secondary', id: 'listen-btn', 'aria-label': 'Listen back to your recording',
+          onclick: function (e) { playAll(srcs, e.currentTarget); }, text: 'Listen back' }) : null,
+        el('button', { type: 'button', className: 'btn btn-secondary', 'aria-label': 'Record again, replacing what you recorded',
+          disabled: pendingAudio.length && !failed ? true : null,
+          onclick: function () {
+            if (window.confirm('Record again? This replaces your recording and the words written out from it.')) { stopPlayback(); startRecording('replace'); }
+          }, text: 'Record again' }),
+        el('button', { type: 'button', className: 'btn btn-secondary', 'aria-label': 'Add more: record another bit to add on',
+          disabled: pendingAudio.length && !failed ? true : null,
+          onclick: function () { stopPlayback(); startRecording('append'); } }, [svgIcon('mic'), 'Add more'])
+      ]);
+      wrap.appendChild(actions);
+    }
+
+    if (state.micProblem) wrap.appendChild(micHelp(state.micProblem));
+
+    var label = audios.length ? 'Here are your words. Change anything you like.' : 'Prefer to type?';
+    var ta = el('textarea', { id: 'answer-text', className: 'field field-long', rows: audios.length ? '7' : '4', value: d.text || '',
+      'aria-label': audios.length ? 'Your words, written out. You can change them.' : 'Prefer to type? Type your answer here' });
+    ta.addEventListener('input', function () { state.draft.text = ta.value; markDirty(); });
+    wrap.appendChild(el('div', { className: 'field-wrap' }, [
+      el('label', { className: 'field-label', 'for': 'answer-text', text: label }), ta
+    ]));
+    return wrap;
+  }
+
+  function refreshUploadUi() {
+    if (state.q && answerArea && (state.q.type === 'talk' || state.q.type === 'photo' || state.q.type === 'react')) {
+      if (!(rec && rec.mr && rec.mr.state === 'recording')) renderAnswerArea();
+    }
+  }
+
+  /* ---------------- Done ---------------- */
+
+  function renderDone(mod) {
+    clear();
+    var m = mod.module;
+    api.lsDel('gc_pos_' + m.id);
+    root.appendChild(el('div', { className: 'screen center done' }, [
+      el('div', { className: 'done-mark', 'aria-hidden': 'true', text: '✓' }),
+      el('h1', { className: 'title', text: 'Thank you, Gordon' }),
+      el('p', { className: 'lead', text: 'That’s the end of “' + m.title + '”. Every answer is saved, and Jasper will read them soon. You can come back and change anything whenever you like.' }),
+      statusNode = el('p', { className: 'save-status', role: 'status', 'aria-live': 'polite' }),
+      el('div', { className: 'stack' }, [
+        el('a', { className: 'btn btn-primary', href: '#/', text: 'Back to home' }),
+        el('a', { className: 'btn btn-secondary', href: qHash(m.id, 0), text: 'Look over my answers' })
+      ])
+    ]));
+    setStatus(isQueueEmpty() ? 'saved' : (state.status === 'offline' ? 'offline' : 'saving'));
+    focusHeading();
+  }
+
+  /* ---------------- Boot ---------------- */
+
+  window.addEventListener('pagehide', function () { if (state.q && state.dirty) { markDirty(); } });
+  if (api.demo || api.isAdmin()) {
+    var tag = document.getElementById('mode-tag');
+    if (tag) { tag.textContent = api.demo ? 'Demo mode' : 'Preview (admin)'; tag.hidden = false; }
+  }
+  route();
+  if (!isQueueEmpty()) retryAll();
+})();
