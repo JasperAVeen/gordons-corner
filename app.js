@@ -470,7 +470,7 @@
     var m = mod.module;
     var item = mod.flat[idx];
     var q = item.q;
-    state.mid = m.id; state.idx = idx; state.q = q; state.lastNoTranscript = false; state.micProblem = null;
+    state.mid = m.id; state.idx = idx; state.q = q; state.lastNoTranscript = false; state.lastSilent = false; state.micProblem = null;
     api.lsSet('gc_pos_' + m.id, idx);
 
     var saved = mod.answers[q.id];
@@ -806,6 +806,7 @@
       mr.start(1000);
       state.micProblem = null;
       rec.timer = setInterval(tick, 500);
+      startMeter(rec);
       renderAnswerArea();
     }).catch(function (err) {
       rec = null;
@@ -814,6 +815,35 @@
         : (n === 'NotFoundError' || n === 'DevicesNotFoundError') ? 'nomic' : 'other';
       renderAnswerArea();
     });
+  }
+
+  // Sound meter: shows Gordon the mic hears him, and flags silent recordings (e.g. headphones connected).
+  var SILENT_LEVEL = 0.02;
+  function startMeter(r) {
+    r.peak = 0;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      var ctx = new AC(), src = ctx.createMediaStreamSource(r.stream), an = ctx.createAnalyser();
+      an.fftSize = 512; src.connect(an);
+      var buf = new Uint8Array(an.fftSize);
+      r.audioCtx = ctx; r.metered = true;
+      var loop = function () {
+        if (r.stopped || r.finished) return;
+        an.getByteTimeDomainData(buf);
+        var sum = 0;
+        for (var i = 0; i < buf.length; i++) { var v = (buf[i] - 128) / 128; sum += v * v; }
+        var level = Math.sqrt(sum / buf.length);
+        if (level > r.peak) r.peak = level;
+        var bar = document.getElementById('rec-meter-fill');
+        if (bar) bar.style.width = Math.min(100, Math.round(level * 400)) + '%';
+        var hint = document.getElementById('rec-silent');
+        if (hint) hint.textContent = (r.start && Date.now() - r.start > 4000 && r.peak < SILENT_LEVEL)
+          ? 'We can’t hear you yet. If headphones are connected, unplug them or turn off Bluetooth, then try again.' : '';
+        requestAnimationFrame(loop);
+      };
+      requestAnimationFrame(loop);
+    } catch (e) { r.metered = false; }
   }
 
   function tick() {
@@ -835,6 +865,7 @@
     rec.durationSec = Math.round((Date.now() - rec.start) / 1000);
     try { if (rec.mr.state !== 'inactive') rec.mr.stop(); } catch (e) { finishRecording(rec); }
     if (rec.stream) rec.stream.getTracks().forEach(function (t) { t.stop(); });
+    if (rec.audioCtx) { try { rec.audioCtx.close(); } catch (e) {} }
     rec.stopped = true;
   }
 
@@ -842,6 +873,7 @@
     if (r.finished) return;
     r.finished = true;
     if (rec === r) rec = null;
+    state.lastSilent = !!(r.metered && r.peak < SILENT_LEVEL);
     var blob = new Blob(r.chunks || [], { type: (r.mime || 'audio/mp4').split(';')[0] });
     if (!blob.size) { renderAnswerArea(); return; }
     var localId = 'local-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
@@ -923,6 +955,8 @@
         stopBtn,
         el('p', { className: 'rec-timer', id: 'rec-timer', 'aria-live': 'off', text: fmtTime(rec.start ? (Date.now() - rec.start) / 1000 : 0) }),
         el('p', { className: 'rec-hint', text: rec.starting ? 'If asked, tap “Allow” for the microphone.' : 'I’m listening. Take your time.' }),
+        el('div', { className: 'rec-meter', 'aria-hidden': 'true' }, [el('div', { className: 'rec-meter-fill', id: 'rec-meter-fill' })]),
+        el('p', { className: 'rec-warning', id: 'rec-silent', role: 'status' }),
         el('p', { className: 'rec-warning', id: 'rec-warning', role: 'status' })
       ]));
       return wrap;
@@ -949,6 +983,8 @@
         var safe = myUploads.every(function (u) { return u.storedLocally; });
         wrap.appendChild(el('p', { className: 'warn-box', role: 'status', text: 'Not saved yet, we’ll keep trying. ' +
           (safe ? 'Your recording is kept safely on this device.' : 'Please keep this page open until it says Saved.') }));
+      } else if (state.lastNoTranscript && state.lastSilent) {
+        wrap.appendChild(el('p', { className: 'warn-box', role: 'status', text: 'We couldn’t hear anything in that recording. If headphones are connected, unplug them or turn off Bluetooth, then tap “Record again”.' }));
       } else if (state.lastNoTranscript) {
         wrap.appendChild(el('p', { className: 'help', text: 'Your recording is saved. We couldn’t write out the words this time, and that’s fine: Jasper can listen to it.' }));
       }
