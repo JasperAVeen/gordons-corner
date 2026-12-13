@@ -9,9 +9,15 @@
  *   POST {action:"saveAnswer", k, moduleId, questionId, answer}            -> {saved: Answer}
  *   POST {action:"uploadMedia", k, moduleId, questionId, kind, mimeType, base64, durationSec?, uploadId?}
  *                                         -> {mediaId, url, kind, durationSec?, transcript?, transcribeError?}
- *   GET  ?action=answers&admin=KEY[&moduleId=ID] -> {modules:[full module json], answers:[Row]}
+ *   GET  ?action=answers&admin=KEY[&moduleId=ID] -> {modules:[full module json], answers:[Row], materials:[Material]}
  *   POST {action:"saveModule", admin, module}  -> {saved:true, id}
  *   GET  ?action=ping&k=KEY               -> {role:"gordon"|"admin"}  (handy for checking a key)
+ *   GET  ?action=materials&k=KEY          -> {materials:[Material]}   (Gordon: live only; admin: all but hidden)
+ *   POST {action:"openedMaterial", k, materialId} -> {recorded:true|false}  (admin opens are never recorded)
+ *   Material = {id, title, note, url, highlight, order (number|null), added ("yyyy-mm-dd" or ""), relatedModule,
+ *               opened, firstOpened? (ISO)}  + for admin: {status, openCount, lastOpened? (ISO)}
+ *   Admin only (materials and answers): skippedMaterials:[{row, title, reason}] = rows of the Materials tab that
+ *               were left out (e.g. "no title", "link must start with https://", "header 'url' not found").
  * POST bodies are sent as text/plain JSON strings (no CORS preflight). GET and POST share one router.
  *
  * Script Properties: GORDON_KEY, ADMIN_KEY, OPENAI_API_KEY (optional),
@@ -21,6 +27,9 @@
 var ANSWER_HEADERS = ['updatedAt', 'moduleId', 'sectionTitle', 'questionId', 'prompt', 'type', 'text',
   'choices', 'other', 'rating', 'transcript', 'mediaLinks', 'private', 'skipped', 'rawJson'];
 var MODULE_HEADERS = ['id', 'status', 'title', 'json', 'updatedAt'];
+// Materials tab: Jasper edits it by hand. The last three columns are written by the back end only.
+var MATERIAL_HEADERS = ['id', 'title', 'note', 'url', 'highlight', 'status', 'order', 'added', 'relatedModule',
+  'firstOpened', 'lastOpened', 'openCount'];
 var MEDIA_FOLDER_NAME = "Gordon's Corner media";
 var DEFAULT_TRANSCRIBE_MODEL = 'gpt-4o-mini-transcribe';
 var MAX_CELL = 49000;                 // Google Sheets cells hold at most 50,000 characters
@@ -35,6 +44,7 @@ function setup() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   ensureSheet_(ss, 'Answers', ANSWER_HEADERS);
   ensureSheet_(ss, 'Modules', MODULE_HEADERS);
+  ensureSheet_(ss, 'Materials', MATERIAL_HEADERS);
   var folder = getMediaFolder_();
   var props = PropertiesService.getScriptProperties();
   ['GORDON_KEY', 'ADMIN_KEY'].forEach(function (name) {
@@ -83,7 +93,8 @@ function handle_(req) {
     var role = roleFor_(req);
     if (!role) return json_({ ok: false, error: 'Not allowed' });
     var actions = { ping: actPing_, modules: actModules_, module: actModule_, saveAnswer: actSaveAnswer_,
-      uploadMedia: actUploadMedia_, answers: actAnswers_, saveModule: actSaveModule_ };
+      uploadMedia: actUploadMedia_, answers: actAnswers_, saveModule: actSaveModule_,
+      materials: actMaterials_, openedMaterial: actOpenedMaterial_ };
     var name = String(req.action || '');
     if (!Object.prototype.hasOwnProperty.call(actions, name)) return json_({ ok: false, error: 'Unknown action' });
     var fn = actions[name];
@@ -256,7 +267,13 @@ function actAnswers_(req, role) {
     rows.push(answerRow_(hit.moduleId, titles[hit.moduleId] || hit.moduleId, hit.sectionTitle,
       { id: hit.questionId, prompt: hit.prompt, type: hit.type }, hit, true));
   });
-  return { modules: modules, answers: rows };
+  // Jasper's page also lists the materials with open stats. A messy Materials tab must not hide the answers.
+  var materials = [], skipped = [], materialsError;
+  try { var mv = materialsView_('admin'); materials = mv.materials; skipped = mv.skipped; }
+  catch (err) { console.error(err && err.stack ? err.stack : err); materialsError = 'The Materials tab could not be read.'; }
+  var out = { modules: modules, answers: rows, materials: materials, skippedMaterials: skipped };
+  if (materialsError) out.materialsError = materialsError;
+  return out;
 }
 
 /** One Row for Jasper's page. */
@@ -302,6 +319,240 @@ function actSaveModule_(req, role) {
     sh.appendRow(record);
   });
   return { saved: true, id: m.id };
+}
+
+function actMaterials_(req, role) {
+  var mv = materialsView_(role), out = { materials: mv.materials };
+  if (role === 'admin') out.skippedMaterials = mv.skipped; // Jasper sees why a row isn't showing; Gordon never does
+  return out;
+}
+
+/**
+ * Gordon opened a material: record it. Admin preview opens are ignored (ok, nothing written).
+ * Gordon can only record items he can see (live ones); anything else gets a friendly error.
+ */
+function actOpenedMaterial_(req, role) {
+  var id = String(req.materialId == null ? '' : req.materialId).trim();
+  if (!id || id.length > 64) throw fail_('That item could not be found. It may have been taken down.');
+  if (role === 'admin') return { recorded: false };
+  withLock_(function () {
+    var t = readMaterialTable_(true);
+    var hit = t.items.filter(function (m) { return m.id === id && m.status === 'live'; })[0];
+    if (!hit) throw fail_('That item could not be found. It may have been taken down.');
+    var now = new Date();
+    if (!hit.firstOpened) setMaterialCell_(t, hit.row, 'firstOpened', now);
+    setMaterialCell_(t, hit.row, 'lastOpened', now);
+    setMaterialCell_(t, hit.row, 'openCount', hit.openCount + 1);
+  });
+  return { recorded: true };
+}
+
+// ---------------------------------------------------------------- materials storage
+
+/**
+ * The materials a role may see, sorted: numbered `order` first (lowest first), then the rest newest `added` first.
+ * Gordon: status live only. Admin: everything except hidden, plus status / openCount / lastOpened.
+ */
+function materialsFor_(role) { return materialsView_(role).materials; }
+
+/** {materials: as materialsFor_, skipped: [{row, title, reason}] rows left out of the tab}. */
+function materialsView_(role) {
+  var t = readMaterials_();
+  var items = t.items.filter(function (m) {
+    return role === 'admin' ? m.status !== 'hidden' : m.status === 'live';
+  });
+  items.sort(function (a, b) {
+    var ao = a.order != null, bo = b.order != null;
+    if (ao !== bo) return ao ? -1 : 1;
+    if (ao && a.order !== b.order) return a.order - b.order;
+    if (a.added !== b.added) return a.added < b.added ? 1 : -1; // "yyyy-mm-dd" sorts as text; blank goes last
+    return a.row - b.row;
+  });
+  var list = items.map(function (m) {
+    var out = { id: m.id, title: m.title, note: m.note, url: m.url, highlight: m.highlight, order: m.order,
+      added: m.added, relatedModule: m.relatedModule, opened: !!m.firstOpened };
+    if (m.firstOpened) out.firstOpened = m.firstOpened;
+    if (role === 'admin') {
+      out.status = m.status;
+      out.openCount = m.openCount;
+      if (m.lastOpened) out.lastOpened = m.lastOpened;
+    }
+    return out;
+  });
+  return { materials: list, skipped: t.skipped };
+}
+
+/**
+ * Usable materials (title + https url), all statuses. Rows Jasper added without an id (or with a copied,
+ * duplicate id) get a new id written back, and a blank `added` is filled with today, under the lock.
+ */
+function readMaterials_() {
+  var t = readMaterialTable_(false);
+  if (!t.needsIds) return t;
+  return withLock_(function () { return readMaterialTable_(true); }); // re-read inside the lock, then fix
+}
+
+/**
+ * Reads the Materials tab (creating it if missing). Columns are found by header name, so Jasper can reorder
+ * them or type "Related module" instead of "relatedModule". With fix=true (caller holds the lock) missing
+ * back-end columns are added and missing ids / added dates are written back.
+ * A row that gets a new id (blank, or a copied duplicate) also has firstOpened / lastOpened / openCount cleared,
+ * so a copy doesn't inherit the original's "Opened" record. With duplicates the earliest row (sheet order) keeps
+ * the id. Rows left out are listed in `skipped` ({row, title, reason}) for Jasper.
+ * Returns {sheet, cols:{name: 1-based column}, items:[parsed row], needsIds, skipped}.
+ */
+function readMaterialTable_(fix) {
+  var sh = sheet_('Materials', MATERIAL_HEADERS);
+  var cols = materialColumns_(sh, fix);
+  var tz = Session.getScriptTimeZone();
+  var get = function (r, name) { return cols[name] ? r[cols[name] - 1] : ''; };
+  var items = [], seen = Object.create(null), needsIds = false, skipped = []; // no prototype: an id may be "constructor"
+  var missing = ['title', 'url'].filter(function (name) { return !cols[name]; });
+  allRows_(sh).forEach(function (r, i) {
+    if (r.every(function (v) { return v === false || cellText_(v) === ''; })) return; // empty row (unticked boxes too)
+    var rawAdded = get(r, 'added');
+    var m = {
+      row: i + 2,
+      id: idCell_(get(r, 'id')).trim().slice(0, 64),
+      title: cellText_(get(r, 'title')),
+      note: cellText_(get(r, 'note')),
+      url: cellText_(get(r, 'url')),
+      highlight: yesCell_(get(r, 'highlight')),
+      status: materialStatus_(get(r, 'status')),
+      order: numberCell_(get(r, 'order')),
+      added: dateCell_(get(r, 'added'), tz),
+      relatedModule: moduleIdCell_(get(r, 'relatedModule')),
+      firstOpened: timeCell_(get(r, 'firstOpened')),
+      lastOpened: timeCell_(get(r, 'lastOpened')),
+      openCount: Math.max(0, Math.floor(numberCell_(get(r, 'openCount')) || 0))
+    };
+    // Untrusted values: skip half-filled rows and non-https links, and tell Jasper why.
+    var reason = missing.length ? "header '" + missing[0] + "' not found"
+      : !m.title ? 'no title'
+      : !m.url ? 'no link'
+      : !/^https:\/\//i.test(m.url) ? 'link must start with https://'
+      : !isSafeUrl_(m.url) ? 'link has a space or a character that isn\'t allowed (" \' < >)' : '';
+    if (reason) {
+      if (m.status !== 'hidden') skipped.push({ row: m.row, title: m.title.slice(0, 80), reason: reason });
+      return;
+    }
+    if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(m.relatedModule)) m.relatedModule = '';
+    if (!m.id || seen[m.id]) {
+      needsIds = true;
+      if (!fix) return;
+      m.id = newMaterialId_(seen);
+      sh.getRange(m.row, cols.id).setValue(m.id);
+      // A copied row starts fresh: it must not inherit the original's open record.
+      ['firstOpened', 'lastOpened', 'openCount'].forEach(function (name) {
+        if (cols[name] && cellText_(get(r, name)) !== '') sh.getRange(m.row, cols[name]).setValue('');
+      });
+      m.firstOpened = ''; m.lastOpened = ''; m.openCount = 0;
+      // Fill today only if the cell is truly blank: never overwrite something Jasper typed.
+      if (cellText_(rawAdded) === '' && !isDate_(rawAdded)) {
+        m.added = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+        sh.getRange(m.row, cols.added).setValue(m.added); // Sheets shows it as a date
+      }
+    }
+    seen[m.id] = true;
+    items.push(m);
+  });
+  return { sheet: sh, cols: cols, items: items, needsIds: needsIds, skipped: skipped };
+}
+
+/** A questionnaire id as Jasper might type it: "Brand Feedback" -> "brand-feedback". */
+function moduleIdCell_(v) {
+  return idCell_(v).trim().toLowerCase().replace(/[\s_]+/g, '-');
+}
+
+/** Maps each Materials header to its 1-based column. With fix=true, appends any missing header on the right. */
+function materialColumns_(sh, fix) {
+  var norm = function (h) { return String(h == null ? '' : h).toLowerCase().replace(/[^a-z]/g, ''); };
+  var lastCol = Math.max(sh.getLastColumn(), 1);
+  var header = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  var found = Object.create(null);
+  header.forEach(function (h, i) { var k = norm(h); if (k && !found[k]) found[k] = i + 1; });
+  var cols = {};
+  MATERIAL_HEADERS.forEach(function (name) {
+    var c = found[norm(name)];
+    if (!c && fix) {
+      c = ++lastCol;
+      sh.getRange(1, c).setValue(name).setFontWeight('bold');
+    }
+    if (c) cols[name] = c;
+  });
+  return cols;
+}
+
+/** Writes one back-end cell of a Materials row (the caller holds the lock). */
+function setMaterialCell_(t, row, name, value) { t.sheet.getRange(row, t.cols[name]).setValue(value); }
+
+/** A short id not used yet, e.g. "m3f9a1c". */
+function newMaterialId_(seen) {
+  var id;
+  do { id = 'm' + Utilities.getUuid().replace(/-/g, '').slice(0, 6).toLowerCase(); } while (seen[id]);
+  return id;
+}
+
+/** Only plain https:// links are served (no http, javascript:, spaces or quotes). */
+function isSafeUrl_(url) { return /^https:\/\/[^\s"'<>]+$/i.test(url) && url.length <= 2000; }
+
+function cellText_(v) { return v == null ? '' : String(v).replace(/^'/, '').trim(); }
+
+/** Yes / Y / TRUE / 1 / ticked checkbox = true; anything else (No, blank) = false. */
+function yesCell_(v) {
+  if (v === true) return true;
+  return ['yes', 'y', 'true', '1', 'x', '✓', '✔'].indexOf(String(v == null ? '' : v).trim().toLowerCase()) >= 0;
+}
+
+/** live / draft / hidden; blank = live; anything unexpected is treated as draft (shown to Jasper only). */
+function materialStatus_(v) {
+  var s = String(v == null ? '' : v).trim().toLowerCase();
+  if (!s || s === 'live') return 'live';
+  if (s === 'hidden' || s === 'hide') return 'hidden';
+  return 'draft';
+}
+
+/** A number (or numeric text), else null. */
+function numberCell_(v) {
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  var s = String(v == null ? '' : v).trim();
+  if (!s || !isFinite(Number(s))) return null;
+  return Number(s);
+}
+
+function isDate_(v) { return Object.prototype.toString.call(v) === '[object Date]' && !isNaN(v.getTime()); }
+
+/**
+ * A date cell (Date or typed text such as 2026-12-13, 13/12/2026 or 13 Dec 2026) as "yyyy-mm-dd", or "".
+ * Day/month order is Australian (13/12/2026). Text without a year (e.g. "Dec 13") is not guessed: "".
+ */
+function dateCell_(v, tz) {
+  if (isDate_(v)) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  var s = String(v == null ? '' : v).trim(), m;
+  var pad = function (n) { return (n < 10 ? '0' : '') + n; };
+  var ymd = function (y, mo, d) {
+    if (y < 100) y += 2000;
+    var dt = new Date(Date.UTC(y, mo - 1, d));
+    if (dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return ''; // e.g. 31/02
+    return y + '-' + pad(mo) + '-' + pad(d);
+  };
+  if ((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) return ymd(+m[1], +m[2], +m[3]);
+  if ((m = s.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2}|\d{4})$/))) return ymd(+m[3], +m[2], +m[1]); // Australian d/m/y
+  // Month names ("13 Dec 2026", "December 13, 2026") only with a 4-digit year: Date.parse("Dec 13") would be 2001.
+  var mon = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+  if ((m = s.match(/^(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3})[a-z]*\.?,?\s+(\d{4})$/i)) && mon[m[2].toLowerCase()])
+    return ymd(+m[3], mon[m[2].toLowerCase()], +m[1]);
+  if ((m = s.match(/^([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})$/i)) && mon[m[1].toLowerCase()])
+    return ymd(+m[3], mon[m[1].toLowerCase()], +m[2]);
+  return '';
+}
+
+/** A timestamp cell (Date or text) as an ISO string, or "". */
+function timeCell_(v) {
+  if (isDate_(v)) return v.toISOString();
+  var s = String(v == null ? '' : v).trim();
+  var t = /^\d{4}-\d{2}-\d{2}/.test(s) ? Date.parse(s) : NaN;
+  return isNaN(t) ? '' : new Date(t).toISOString();
 }
 
 // ---------------------------------------------------------------- modules and answers storage
@@ -433,7 +684,10 @@ function cellSafe_(v) {
 function withLock_(fn) {
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) throw fail_('The server is busy. Please try again in a moment.');
-  try { return fn(); } finally { lock.releaseLock(); }
+  try { return fn(); } finally {
+    // Write everything out before another request can read the sheet.
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
 }
 
 /** The private Drive folder for recordings and photos (created on first use, remembered by id). */

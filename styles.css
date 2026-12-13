@@ -108,11 +108,47 @@ h1:focus { outline: none; }
 .card-count { font-size: 20px; color: var(--ink-2); }
 .card-cta { font-size: 20px; font-weight: 700; color: var(--wine); }
 .card-empty { font-size: 21px; color: var(--ink-2); background: var(--paper); border-radius: var(--radius); padding: 22px; }
-.tag { font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; padding: 3px 9px; border-radius: 999px; background: var(--cream-2); color: var(--ink-2); white-space: nowrap; }
+.tag { font-size: 20px; font-weight: 700; letter-spacing: .02em; padding: 3px 12px; border-radius: 999px; background: var(--cream-2); color: var(--ink-2); white-space: nowrap; }
 .tag-small { font-size: 11px; margin-left: 6px; }
 
 .progress { height: 10px; background: var(--cream-2); border-radius: 999px; overflow: hidden; }
 .progress-fill { height: 100%; background: var(--wine); border-radius: 999px; transition: width .3s; }
+
+/* ---------- Have a look (materials) ---------- */
+.look { margin: 0 0 36px; }
+.home-heading { font-family: var(--serif); font-size: 28px; font-weight: 600; line-height: 1.2; margin: 26px 0 8px; }
+/* "Questions for you" starts a new part of the page: a rule above and a bigger, wine heading. */
+.home-heading-q { font-size: 32px; color: var(--wine); margin-top: 8px; padding-top: 26px; border-top: 3px solid var(--line); scroll-margin-top: 16px; }
+.home-heading-q:focus { outline: none; }
+.look-lead { font-size: 20px; color: var(--ink-2); margin: 0 0 6px; }
+.look-jump { padding-left: 0; padding-right: 0; color: var(--wine); font-weight: 600; text-align: left; }
+.look-sub { font-size: 20px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; color: var(--wine); margin: 22px 0 12px; }
+.look-sub-drafts { color: var(--ink-2); }
+.mat-card { padding-bottom: 22px; }
+.mat-card .card-head { align-items: flex-start; flex-wrap: wrap; }
+.mat-card .card-title { margin-bottom: 8px; min-width: 0; overflow-wrap: anywhere; }
+.mat-note { font-size: 21px; line-height: 1.5; margin: 0 0 18px; overflow-wrap: anywhere; }
+.mat-tags { display: inline-flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0 8px; }
+.mat-badge { font-size: 20px; font-weight: 700; padding: 4px 12px; border-radius: 999px; white-space: nowrap; }
+.mat-badge.is-new { background: var(--wine); color: #fff; }
+.mat-badge.is-opened { background: #E4F0E7; color: var(--green); }
+.mat-badge-small { font-size: 20px; padding: 2px 10px; }
+.mat-list { list-style: none; margin: 0; padding: 0; background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); overflow: hidden; }
+.mat-list li + li { border-top: 1px solid var(--line); }
+.mat-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-height: 64px; padding: 14px 18px;
+  color: var(--ink); text-decoration: none; -webkit-tap-highlight-color: transparent;
+}
+.mat-row:hover { background: var(--wine-soft); }
+.mat-row:focus-visible { outline-offset: -3px; }
+.mat-row-main { flex: 1 1 12em; min-width: 0; display: flex; flex-direction: column; }
+.mat-row-title { font-size: 21px; font-weight: 650; color: var(--wine); text-decoration: underline; text-underline-offset: 4px; text-decoration-thickness: 1px; overflow-wrap: anywhere; }
+.mat-row-note { font-size: 20px; color: var(--ink-2); white-space: pre-line; overflow-wrap: anywhere; }
+/* Badges and date sit on the right when there's room, and drop under the title (and wrap) when there isn't. */
+.mat-row-side { flex: 0 1 auto; min-width: 0; max-width: 100%; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.mat-row-date { font-size: 20px; color: var(--ink-2); white-space: normal; overflow-wrap: anywhere; text-align: right; }
+.mat-row-then-wrap { padding: 0 18px 16px; }
+.mat-row-then { width: 100%; }
 
 /* ---------- Question ---------- */
 .q-progress { margin-bottom: 26px; }
@@ -252,6 +288,10 @@ h1:focus { outline: none; }
 .r-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
 .badge { font-size: 13px; font-weight: 700; padding: 3px 9px; border-radius: 999px; background: var(--cream-2); color: var(--ink-2); }
 .badge-private { background: var(--wine-soft); color: var(--wine); }
+.badge-start { background: #E3ECF7; color: #1F4E79; }
+.mat-warn { background: var(--amber-bg); color: #5A3A00; border-radius: 12px; padding: 12px 16px; margin: 10px 0 14px; }
+.mat-warn ul { margin: 6px 0 0; padding-left: 22px; }
+.mat-warn-link { background: none; border: 0; padding: 0; color: #5A3A00; text-decoration: underline; cursor: pointer; font: inherit; }
 .r-text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0; }
 .r-transcript { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--ink-2); font-size: 16px; margin: 6px 0; }
 .r-choices { margin: 6px 0; padding-left: 22px; }
@@ -269,6 +309,13 @@ h1:focus { outline: none; }
 }
 @media (max-width: 360px) {
   .app { padding-left: 16px; padding-right: 16px; }
+  /* Big text or 200% zoom: the date and badge go under the title. */
+  .mat-row-side { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .mat-row-date { text-align: left; }
+  .mat-row { padding: 12px 14px; }
+  .mat-row-then-wrap { padding: 0 14px 14px; }
+  .mat-card { padding-left: 16px; padding-right: 16px; }
+  .mat-card .btn { padding-left: 12px; padding-right: 12px; }
   .prompt { font-size: 27px; }
   .talk-actions { grid-template-columns: 1fr; }
   /* Big text or 200% zoom: stack Back / Next, and let the private switch wrap under its words. */
@@ -278,3 +325,7 @@ h1:focus { outline: none; }
 }
 .rec-meter { width: 220px; max-width: 80%; height: 14px; margin: 14px auto 0; background: #efe4d8; border-radius: 7px; overflow: hidden; }
 .rec-meter-fill { height: 100%; width: 0; background: #7a1f2b; border-radius: 7px; transition: width 80ms linear; }
+.badge-live { background: #E4F0E7; color: var(--green); }
+.badge-opened { background: #E4F0E7; color: var(--green); }
+.badge-unopened { background: var(--amber-bg); color: #5A3A00; }
+.r-mat-stat { font-weight: 600; margin: 6px 0 0; }

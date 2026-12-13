@@ -225,7 +225,7 @@
             });
           });
         });
-        return { ok: true, modules: mods, answers: rows };
+        return { ok: true, modules: mods, answers: rows, materials: demoMaterialList(true) };
       });
     },
     saveModule: function (body) {
@@ -234,8 +234,112 @@
       saveDb(d);
       demoModulesPromise = null;
       return Promise.resolve({ ok: true, saved: true });
+    },
+    materials: function () {
+      return delay(150).then(function () { return { ok: true, materials: demoMaterialList(!!admin) }; });
+    },
+    openedMaterial: function (body) {
+      if (admin) return Promise.resolve({ ok: true }); // Jasper looking: not counted
+      var d = db();
+      d.materialOpens = d.materialOpens || {};
+      var o = d.materialOpens[body.materialId] || { openCount: 0 };
+      var now = new Date().toISOString();
+      if (!o.firstOpened) o.firstOpened = now;
+      o.lastOpened = now;
+      o.openCount = (o.openCount || 0) + 1;
+      d.materialOpens[body.materialId] = o;
+      saveDb(d);
+      return Promise.resolve({ ok: true });
     }
   };
+
+  function demoMaterialList(adminView) {
+    var opens = db().materialOpens || {};
+    return demoMaterials().map(function (m) {
+      var o = opens[m.id] || {};
+      var out = Object.assign({}, m, { opened: !!o.firstOpened });
+      if (o.firstOpened) out.firstOpened = o.firstOpened;
+      if (adminView) { out.status = 'live'; out.openCount = o.openCount || 0; out.lastOpened = o.lastOpened || ''; }
+      return out;
+    });
+  }
+
+  // Three sample materials for demo mode. Dates are "yyyy-MM-dd", a few days back from today.
+  function demoMaterials() {
+    function daysAgo(n) {
+      var t = new Date(Date.now() - n * 86400000);
+      return t.getFullYear() + '-' + ('0' + (t.getMonth() + 1)).slice(-2) + '-' + ('0' + t.getDate()).slice(-2);
+    }
+    return [
+      { id: 'demo-m1', title: 'The new labels: first look', url: 'https://example.com/new-labels',
+        note: 'Jasper’s first go at the new labels. Take your time, then tell us what you think.',
+        highlight: true, order: 1, added: daysAgo(0), relatedModule: 'brand-feedback' },
+      { id: 'demo-m2', title: 'A short article worth a read', url: 'https://example.com/article',
+        note: 'About five minutes to read. No need to reply.', highlight: false, order: 2, added: daysAgo(3), relatedModule: '' },
+      { id: 'demo-m3', title: 'Old photos Jasper found', url: 'https://example.com/photos',
+        note: 'A folder of photos. Do any of these bring back memories?', highlight: false, order: '', added: daysAgo(10), relatedModule: '' }
+    ];
+  }
+
+  /* ---------------- Materials helpers (shared by both pages) ---------------- */
+
+  function isYes(v) { return v === true || v === 1 || /^(yes|y|true|1)$/i.test(String(v == null ? '' : v).trim()); }
+  function httpsUrl(u) { u = String(u || '').trim(); return /^https:\/\/[^\s]+$/i.test(u) ? u : null; }
+  function addedTime(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return 0;
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+    var t = m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : Date.parse(s);
+    return isNaN(t) ? 0 : t;
+  }
+
+  // Cleans the list (untrusted Sheet values), sorts it like the Sheet says, and splits it into
+  // "Start here" (the first 3 highlighted LIVE ones) and the rest, exactly as Gordon sees it. Drafts never take a
+  // Start-here slot: they come back separately in `drafts` (for Jasper's preview). `all` = live items only, in
+  // Gordon's order (start then rest). opts.liveOnly: leave drafts out altogether.
+  function arrangeMaterials(list, opts) {
+    var items = (Array.isArray(list) ? list : []).map(function (m, i) {
+      if (!m || typeof m !== 'object') return null;
+      var url = httpsUrl(m.url);
+      var title = String(m.title == null ? '' : m.title).trim();
+      if (!url || !title) return null;
+      var status = String(m.status || 'live').trim().toLowerCase() || 'live';
+      if (status === 'hidden') return null;
+      if (opts && opts.liveOnly && status !== 'live') return null;
+      var ord = m.order === '' || m.order == null ? NaN : Number(m.order);
+      return Object.assign({}, m, { id: String(m.id || ''), title: title, url: url,
+        note: String(m.note == null ? '' : m.note).trim(), status: status, highlight: isYes(m.highlight),
+        relatedModule: String(m.relatedModule || '').trim(), _ord: isFinite(ord) ? ord : null,
+        _added: addedTime(m.added), _i: i });
+    }).filter(function (m) { return m && m.id; });
+    items.sort(function (a, b) {
+      if (a._ord != null && b._ord != null && a._ord !== b._ord) return a._ord - b._ord;
+      if ((a._ord != null) !== (b._ord != null)) return a._ord != null ? -1 : 1;
+      if (a._ord == null && a._added !== b._added) return b._added - a._added;
+      return a._i - b._i;
+    });
+    var start = [], rest = [], drafts = [];
+    items.forEach(function (m) {
+      if (m.status !== 'live') { drafts.push(m); return; }
+      (m.highlight && start.length < 3 ? start : rest).push(m);
+    });
+    return { start: start, rest: rest, drafts: drafts, all: start.concat(rest) };
+  }
+
+  // "13 Dec" (plus the year if it isn't this year). Date-only values are taken as that calendar day.
+  function fmtAdded(v) {
+    var s = String(v == null ? '' : v).trim();
+    if (!s) return '';
+    var dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(s);
+    var t = addedTime(s);
+    if (!t) return s.length <= 20 ? s : '';
+    var tz = dateOnly ? 'UTC' : 'Australia/Melbourne';
+    var d = new Date(t);
+    var opts = { day: 'numeric', month: 'short', timeZone: tz };
+    var year = d.toLocaleDateString('en-AU', { year: 'numeric', timeZone: tz });
+    if (year !== new Date().toLocaleDateString('en-AU', { year: 'numeric', timeZone: 'Australia/Melbourne' })) opts.year = 'numeric';
+    try { return d.toLocaleDateString('en-AU', opts); } catch (e) { return s; }
+  }
 
   /* ---------------- Public API ---------------- */
 
@@ -281,6 +385,17 @@
       var body = { action: 'saveModule', module: module };
       return DEMO ? demo.saveModule(body) : httpPost(body);
     },
+    // Things Jasper would like Gordon to look at. An older back end without materials answers with an error.
+    materials: function () {
+      return DEMO ? demo.materials() : httpGet({ action: 'materials' });
+    },
+    // Fire-and-forget note that Gordon opened one. keepalive lets it finish even if the page goes away.
+    openedMaterial: function (id) {
+      var body = { action: 'openedMaterial', materialId: id };
+      return DEMO ? demo.openedMaterial(body) : httpPost(body, { keepalive: true });
+    },
+    arrangeMaterials: arrangeMaterials,
+    fmtAdded: fmtAdded,
     // A URL that an <audio>/<img> can use directly, or null (e.g. a Drive view link).
     playableSrc: function (media) {
       if (!media || !media.url) return null;

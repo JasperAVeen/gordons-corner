@@ -524,6 +524,10 @@
   function renderHome() {
     renderLoading();
     state.mods = {};
+    // Materials load alongside the topics but never hold them up: the questions show as soon as they're here, and
+    // "Have a look" slots in above them whenever the materials arrive (however late). If they fail, or an older
+    // back end doesn't know them yet, the section just isn't shown.
+    var materials = loadMaterials();
     // Let answers that are still on their way arrive first, so the counts are right.
     waitForSaves(5000).then(function () { return api.listModules(); }).then(function (res) {
       clear();
@@ -532,16 +536,200 @@
       var hello = hour < 12 ? 'Good morning, Gordon' : (hour < 17 ? 'G’day, Gordon' : 'Good evening, Gordon');
       var list = el('div', { className: 'cards' });
       mods.forEach(function (m) { list.appendChild(moduleCard(m)); });
-      root.appendChild(el('div', { className: 'screen' }, [
+      var slot = el('div', { className: 'look-slot' });
+      var qHeading = el('h2', { className: 'home-heading home-heading-q', id: 'questions-heading', tabindex: '-1', hidden: true,
+        text: 'Questions for you' });
+      var lead = el('p', { className: 'lead', text: 'Pick a topic below. Everything saves as you go, so you can stop any time and come back later.' });
+      var screen = el('div', { className: 'screen' }, [
         topbar(false),
         el('h1', { className: 'title', text: hello }),
-        el('p', { className: 'lead', text: 'Pick a topic below. Everything saves as you go, so you can stop any time and come back later.' }),
+        slot,
+        qHeading,
+        lead,
         mods.length ? list : el('p', { className: 'card-empty', text: 'Nothing to answer just now. Jasper will let you know when there’s something new.' }),
         statusNode = el('p', { className: 'save-status', role: 'status', 'aria-live': 'polite' })
-      ]));
+      ]);
+      root.appendChild(screen);
       if (!isQueueEmpty()) { setStatus('saving'); retryAll(); }
+      sendUnsentOpens();
       focusHeading();
+      materials.then(function (mats) {
+        if (!screen.parentNode || slot.firstChild) return; // he has moved on to another screen
+        var look = materialsSection(mats, mods, qHeading);
+        if (!look) return;
+        slot.appendChild(look);
+        qHeading.hidden = false;
+      });
     }, function (err) { renderError(err, false); });
+  }
+
+  /* ---------------- Have a look (materials) ---------------- */
+
+  var MAT_OPENED = 'gc_mat_opened';  // materialId -> when he opened it (so the badge flips at once)
+  var MAT_UNSENT = 'gc_mat_unsent';  // opens not yet recorded by the server: tried again next time
+
+  // Never rejects. No time limit: the topics don't wait for it, and a slow answer still shows when it comes.
+  function loadMaterials() {
+    try {
+      return api.materials().then(function (res) { return (res && res.materials) || []; }, function () { return []; });
+    } catch (e) { return Promise.resolve([]); }
+  }
+
+  function openedLocally(id) { return !!(api.lsGet(MAT_OPENED, {}) || {})[id]; }
+
+  function recordOpen(id) {
+    if (api.isAdmin()) return; // Jasper previewing: not counted
+    var opened = api.lsGet(MAT_OPENED, {}) || {};
+    if (!opened[id]) { opened[id] = nowIso(); store(MAT_OPENED, opened); }
+    sendOpen(id);
+  }
+  var opensInFlight = {};
+  function sendOpen(id) {
+    var unsent = api.lsGet(MAT_UNSENT, []) || [];
+    if (unsent.indexOf(id) < 0) { unsent.push(id); store(MAT_UNSENT, unsent); }
+    if (opensInFlight[id]) return;
+    opensInFlight[id] = true;
+    var done = function () {
+      store(MAT_UNSENT, (api.lsGet(MAT_UNSENT, []) || []).filter(function (x) { return x !== id; }));
+    };
+    try {
+      api.openedMaterial(id).then(done, function (err) { if (err && err.permanent) done(); })
+        .then(function () { opensInFlight[id] = false; });
+    } catch (e) { opensInFlight[id] = false; /* tolerate: tried again next time */ }
+  }
+  function sendUnsentOpens() {
+    if (api.isAdmin()) return;
+    (api.lsGet(MAT_UNSENT, []) || []).forEach(function (id) { if (typeof id === 'string') sendOpen(id); });
+  }
+
+  // Start here / Everything else are exactly what Gordon sees (live items only). In Jasper's preview, drafts come
+  // after them in their own group, so the preview never shows Gordon's layout differently.
+  function materialsSection(list, mods, qHeading) {
+    var arranged = api.arrangeMaterials(list, { liveOnly: !api.isAdmin() });
+    if (!arranged.all.length && !arranged.drafts.length) return null;
+    var liveMods = {};
+    mods.forEach(function (m) { if (m.status === 'live') liveMods[m.id] = m; });
+    var box = el('section', { className: 'look', 'aria-labelledby': 'look-heading' }, [
+      el('h2', { className: 'home-heading', id: 'look-heading', text: 'Have a look' }),
+      el('p', { className: 'look-lead', text: 'Things Jasper would like you to see. Each one opens on a new page. When you’re done, come back to this one.' }),
+      mods.length ? el('button', { type: 'button', className: 'link-btn look-jump', onclick: function () {
+        if (!qHeading) return;
+        try { qHeading.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch (e) { qHeading.scrollIntoView(); }
+        try { qHeading.focus({ preventScroll: true }); } catch (e) { qHeading.focus(); }
+      }, text: 'Jump to your questions ↓' }) : null
+    ]);
+    if (arranged.start.length) {
+      box.appendChild(el('h3', { className: 'look-sub', text: 'Start here' }));
+      var cards = el('div', { className: 'cards' });
+      arranged.start.forEach(function (m) { cards.appendChild(materialCard(m, liveMods)); });
+      box.appendChild(cards);
+    }
+    if (arranged.rest.length) {
+      if (arranged.start.length) box.appendChild(el('h3', { className: 'look-sub', text: 'Everything else' }));
+      box.appendChild(materialList(arranged.rest, liveMods));
+    }
+    if (arranged.drafts.length) {
+      box.appendChild(el('h3', { className: 'look-sub look-sub-drafts', text: 'Drafts (only you can see these)' }));
+      box.appendChild(materialList(arranged.drafts, liveMods));
+    }
+    return box;
+  }
+  function materialList(items, liveMods) {
+    var ul = el('ul', { className: 'mat-list' });
+    items.forEach(function (m) { ul.appendChild(materialRow(m, liveMods)); });
+    return ul;
+  }
+
+  function isOpened(m) { return !!m.opened || openedLocally(m.id); }
+
+  function openedBadge(m, small) {
+    var on = isOpened(m);
+    return el('span', { className: 'mat-badge' + (on ? ' is-opened' : ' is-new') + (small ? ' mat-badge-small' : ''),
+      text: on ? 'Opened ✓' : 'New' });
+  }
+
+  // After he taps Open: flip the badge straight away (the page itself opens in a new tab).
+  // A second tap on the same item within 2 seconds is ignored (no extra tab, not counted again). Opens are counted
+  // from a tap / click / Enter, a middle-click (auxclick) and a long-press or right-click menu (contextmenu), which is
+  // how "Open in new tab" starts; together they count once inside the same 2 seconds.
+  // A long-press menu he closes again must never block the tap that follows, so only taps block taps.
+  var TAP_GUARD_MS = 2000;
+  var lastTapAt = {}, lastCountAt = {};
+  var within = function (t, now) { return t != null && now >= t && now - t < TAP_GUARD_MS; };
+  function wireOpen(link, m, holder, small) {
+    var handle = function (e) {
+      if (e.type === 'auxclick' && e.button !== 1) return;
+      var now = Date.now();
+      if (e.type === 'click') {
+        if (within(lastTapAt[m.id], now)) { e.preventDefault(); return; } // a quick second tap: no extra tab
+        lastTapAt[m.id] = now;
+      }
+      if (within(lastCountAt[m.id], now)) return; // the same open, already counted
+      lastCountAt[m.id] = now;
+      if (api.isAdmin()) return; // Jasper previewing: not counted
+      recordOpen(m.id);
+      var old = holder.querySelector('.mat-badge');
+      if (old) old.parentNode.replaceChild(openedBadge(m, small), old);
+      if (link.relabel) link.relabel();
+    };
+    link.addEventListener('click', handle);
+    link.addEventListener('auxclick', handle);
+    link.addEventListener('contextmenu', handle);
+    return link;
+  }
+
+  function relatedLink(m, liveMods, extraClass) {
+    var related = m.relatedModule && liveMods[m.relatedModule];
+    if (!related) return null;
+    return el('a', { className: 'btn btn-secondary' + (extraClass ? ' ' + extraClass : ''), href: '#/m/' + encodeURIComponent(related.id),
+      'aria-label': 'Then tell us what you think: ' + related.title, text: 'Then tell us what you think' });
+  }
+
+  function draftTag(m) {
+    return m.status && m.status !== 'live' ? el('span', { className: 'tag tag-mat', text: 'Draft' }) : null;
+  }
+
+  function materialCard(m, liveMods) {
+    var card = el('article', { className: 'card mat-card' });
+    card.appendChild(el('div', { className: 'card-head' }, [
+      el('h4', { className: 'card-title', text: m.title }),
+      el('span', { className: 'mat-tags' }, [draftTag(m), openedBadge(m, false)])
+    ]));
+    if (m.note) card.appendChild(el('p', { className: 'mat-note', text: m.note }));
+    card.appendChild(el('div', { className: 'stack' }, [
+      wireOpen(el('a', { className: 'btn btn-primary', href: m.url, target: '_blank', rel: 'noopener noreferrer',
+        'aria-label': 'Open ' + m.title + ' (opens on a new page)', text: 'Open' }), m, card, false),
+      relatedLink(m, liveMods)
+    ]));
+    return card;
+  }
+
+  // The row's spoken name reads e.g. "Logo ideas. Three options. New. Added 5 Dec. Opens on a new page."
+  function rowLabel(m) {
+    var added = api.fmtAdded(m.added);
+    return [m.title, m.note, m.status && m.status !== 'live' ? 'Draft' : '', isOpened(m) ? 'Opened' : 'New',
+      added ? 'Added ' + added : '', 'Opens on a new page'].filter(Boolean)
+      .map(function (x) { return String(x).replace(/[.\s]+$/, ''); }).join('. ') + '.';
+  }
+  function materialRow(m, liveMods) {
+    var added = api.fmtAdded(m.added);
+    var li = el('li', { className: 'mat-item' });
+    var link = el('a', { className: 'mat-row', href: m.url, target: '_blank', rel: 'noopener noreferrer', 'aria-label': rowLabel(m) }, [
+      el('span', { className: 'mat-row-main' }, [
+        el('span', { className: 'mat-row-title', text: m.title }),
+        m.note ? el('span', { className: 'mat-row-note', text: m.note }) : null
+      ]),
+      el('span', { className: 'mat-row-side' }, [
+        draftTag(m),
+        openedBadge(m, true),
+        added ? el('span', { className: 'mat-row-date', text: added }) : null
+      ])
+    ]);
+    link.relabel = function () { link.setAttribute('aria-label', rowLabel(m)); };
+    li.appendChild(wireOpen(link, m, li, true));
+    var then = relatedLink(m, liveMods, 'mat-row-then');
+    if (then) li.appendChild(el('div', { className: 'mat-row-then-wrap' }, [then]));
+    return li;
   }
 
   function moduleCard(m) {
@@ -1278,7 +1466,7 @@
   }
   if (PREVIEW) {
     document.body.insertBefore(el('p', { className: 'preview-banner', role: 'note',
-      text: 'Preview: answers are not saved' }), document.body.firstChild);
+      text: 'Preview: answers are not saved, and opening things in “Have a look” is not recorded' }), document.body.firstChild);
   }
   // A key from the link is only remembered for Gordon if it is his key, not the admin key.
   if (api.keyFromUrl && !api.demo) {

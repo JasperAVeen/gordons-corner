@@ -5,7 +5,8 @@
   var api = window.GCApi;
   var root = document.getElementById('answers');
   var data = null;      // { modules, latest: { moduleId: { qid: {answer, row} } } }
-  var selected = null;  // module id or '__all'
+  var selected = null;  // module id, '__all' or '__materials'
+  var MATERIALS = '__materials';
 
   function el(tag, props, kids) {
     var node = document.createElement(tag);
@@ -29,7 +30,7 @@
     if (!iso) return '';
     var d = new Date(iso);
     if (isNaN(d)) return String(iso);
-    return d.toLocaleString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return d.toLocaleString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'Australia/Melbourne' });
   }
   function fmtDur(sec) {
     sec = Math.round(Number(sec) || 0);
@@ -104,7 +105,11 @@
         modules.push({ id: mid, title: mid, sections: [{ title: 'Answers', questions: qs }] });
       }
     });
-    return { modules: modules, latest: latest };
+    // An older back end sends no materials: then there is no Materials tab.
+    // skipped: rows of the Materials tab Gordon can't see because something is missing (newer back ends only).
+    var skipped = Array.isArray(res.skippedMaterials) ? res.skippedMaterials.filter(function (x) { return x && typeof x === 'object'; }) : [];
+    return { modules: modules, latest: latest, materials: Array.isArray(res.materials) ? res.materials : null,
+      skippedMaterials: skipped, materialsError: res.materialsError ? String(res.materialsError) : '' };
   }
 
   function countAnswered(m) {
@@ -125,6 +130,8 @@
       return { id: m.id, label: m.title + ' (' + c.n + '/' + c.t + ')', status: m.status };
     });
     opts.push({ id: '__all', label: 'Everything' });
+    // The count is what Gordon sees (live items only); drafts are listed separately on the tab.
+    if (data.materials) opts.push({ id: MATERIALS, label: 'Materials (' + api.arrangeMaterials(data.materials, { liveOnly: true }).all.length + ')' });
     opts.forEach(function (o) {
       picker.appendChild(el('button', { type: 'button', className: 'chip' + (o.id === selected ? ' is-on' : ''), role: 'tab',
         'aria-selected': o.id === selected ? 'true' : 'false', 'data-id': o.id,
@@ -146,18 +153,22 @@
     toggle.querySelector('input').checked = !!hideUnanswered;
     toggle.querySelector('input').addEventListener('change', function (e) { api.lsSet('gc_reader_hide', e.target.checked); render(); });
 
+    var matView = selected === MATERIALS;
     root.appendChild(el('header', { className: 'reader-head' }, [
       el('p', { className: 'brand', text: 'Gordon’s Corner' }),
       el('h1', { className: 'title', text: 'Gordon’s answers' }),
       picker,
       el('div', { className: 'toolbar' }, [
-        el('button', { type: 'button', className: 'btn btn-primary btn-compact', id: 'copy-btn', 'aria-label': 'Copy all answers shown as Markdown text',
-          onclick: function () { copyText(toMarkdown(), copyMsg); }, text: 'Copy all as text' }),
+        el('button', { type: 'button', className: 'btn btn-primary btn-compact', id: 'copy-btn',
+          'aria-label': matView ? 'Copy the materials list as Markdown text' : 'Copy all answers shown as Markdown text',
+          onclick: function () { copyText(matView ? materialsMarkdown() : toMarkdown(), copyMsg); }, text: 'Copy all as text' }),
         el('button', { type: 'button', className: 'btn btn-secondary btn-compact', 'aria-label': 'Reload the latest answers', onclick: load, text: 'Refresh' }),
-        toggle, copyMsg
-      ])
+        matView ? null : toggle, copyMsg
+      ]),
+      matView ? null : materialsNudge()
     ]));
 
+    if (matView) { root.appendChild(materialsView()); return; }
     var mods = selected === '__all' ? data.modules : data.modules.filter(function (m) { return m.id === selected; });
     mods.forEach(function (m) { root.appendChild(moduleView(m, hideUnanswered)); });
   }
@@ -230,6 +241,121 @@
       }
     });
     return card;
+  }
+
+  /* ---------------- Materials (what Gordon has been given to look at) ---------------- */
+
+  // Opened times in Melbourne time, e.g. "13 Dec 2026, 4:05 pm".
+  function fmtMelb(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    if (isNaN(d)) return String(iso);
+    return d.toLocaleString('en-AU', { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: 'Australia/Melbourne' });
+  }
+  function moduleTitle(id) {
+    var m = data.modules.filter(function (x) { return x.id === id; })[0];
+    return m ? m.title : id;
+  }
+  // Facts for one material, as Gordon would see it ("Start here" = among the first 3 highlighted live ones).
+  function materialFacts(m, startIds) {
+    var count = Number(m.openCount) || 0;
+    var opened = !!(m.opened || m.firstOpened || count);
+    return {
+      status: m.status || 'live',
+      place: m.status !== 'live' ? '' : (startIds[m.id] ? 'Start here' : (m.highlight ? 'Highlighted (only the first 3 show as Start here)' : 'Everything else')),
+      opened: opened,
+      openedText: opened
+        ? 'Opened' + (m.firstOpened ? ' first ' + fmtMelb(m.firstOpened) : '') + (count ? ' · ' + count + (count === 1 ? ' time' : ' times') : '')
+          + (m.lastOpened && count > 1 ? ' · last ' + fmtMelb(m.lastOpened) : '')
+        : 'Not opened yet'
+    };
+  }
+  // A gentle note for Jasper: rows in the Materials tab that Gordon isn't seeing, and why.
+  function materialsWarning() {
+    var list = data.skippedMaterials || [];
+    if (!list.length && !data.materialsError) return null;
+    var n = list.length;
+    return el('div', { className: 'mat-warn', role: 'note' }, [
+      el('strong', { text: data.materialsError ? data.materialsError + ' ' : '' }),
+      n ? (n === 1 ? '1 row in the Materials tab isn’t showing for Gordon yet:' : n + ' rows in the Materials tab aren’t showing for Gordon yet:') : null,
+      n ? el('ul', null, list.slice(0, 20).map(function (x) {
+        return el('li', { text: (x.row ? 'Row ' + x.row : 'A row') + (x.title ? ' (“' + x.title + '”)' : '') + ': ' + (x.reason || 'something is missing') });
+      }).concat(n > 20 ? [el('li', { text: '…and ' + (n - 20) + ' more' })] : [])) : null
+    ]);
+  }
+  function materialsNudge() {
+    var n = (data.skippedMaterials || []).length;
+    if (!data.materials || (!n && !data.materialsError)) return null;
+    return el('p', { className: 'mat-warn' }, [
+      data.materialsError ? data.materialsError + ' ' : (n === 1 ? '1 row in the Materials tab needs a look. ' : n + ' rows in the Materials tab need a look. '),
+      el('button', { type: 'button', className: 'mat-warn-link', onclick: function () {
+        selected = MATERIALS; api.lsSet('gc_reader_sel', selected); render();
+      }, text: 'Show me' })
+    ]);
+  }
+  function startHereIds() {
+    var ids = {};
+    api.arrangeMaterials(data.materials, { liveOnly: true }).start.forEach(function (m) { ids[m.id] = true; });
+    return ids;
+  }
+
+  function materialsView() {
+    var arranged = api.arrangeMaterials(data.materials);
+    var items = arranged.all; // live only, in the order Gordon sees them
+    var box = el('section', { className: 'r-module' }, [
+      el('h2', { className: 'r-module-title', text: 'Materials' }),
+      materialsWarning(),
+      el('p', { className: 'muted', text: items.length
+        ? items.filter(function (m) { return materialFacts(m, {}).opened; }).length + ' of ' + items.length + ' opened · in the order Gordon sees them · times in Melbourne time'
+        : (arranged.drafts.length ? 'Nothing live for Gordon yet.' : 'Nothing here yet. Add a row to the Materials tab in the Google Sheet (title and an https:// link).') })
+    ]);
+    var startIds = startHereIds();
+    var addItem = function (m) {
+      var f = materialFacts(m, startIds);
+      var added = api.fmtAdded(m.added);
+      box.appendChild(el('article', { className: 'r-q r-mat' }, [
+        el('h3', { className: 'r-prompt' }, [el('a', { href: m.url, target: '_blank', rel: 'noopener noreferrer', text: m.title })]),
+        el('div', { className: 'r-meta' }, [
+          el('span', { className: 'badge' + (f.status === 'live' ? ' badge-live' : ''), text: f.status === 'live' ? 'Live' : f.status === 'draft' ? 'Draft' : f.status }),
+          f.place ? el('span', { className: 'badge' + (f.place === 'Start here' ? ' badge-start' : ''), text: f.place }) : null,
+          el('span', { className: 'badge ' + (f.opened ? 'badge-opened' : 'badge-unopened'), text: f.opened ? 'Opened ✓' : 'Not opened' }),
+          added ? el('span', { className: 'muted', text: 'Added ' + added }) : null
+        ]),
+        m.note ? el('p', { className: 'r-text', text: m.note }) : null,
+        el('p', { className: 'r-mat-stat', text: f.openedText }),
+        m.relatedModule ? el('p', { className: 'muted', text: 'Then: “' + moduleTitle(m.relatedModule) + '”' + relatedNote(m.relatedModule) }) : null
+      ]));
+    };
+    items.forEach(addItem);
+    if (arranged.drafts.length) {
+      box.appendChild(el('h3', { className: 'r-section-title', text: 'Drafts (Gordon can’t see these yet)' }));
+      arranged.drafts.forEach(addItem);
+    }
+    return box;
+  }
+  // Why a "Then tell us what you think" button may not show for Gordon.
+  function relatedNote(id) {
+    var mod = data.modules.filter(function (x) { return x.id === id; })[0];
+    if (!mod) return ' (no topic with this id, so no button shows)';
+    if (mod.status && mod.status !== 'live') return ' (that topic is ' + mod.status + ', so no button shows yet)';
+    return '';
+  }
+
+  function materialsMarkdown() {
+    var startIds = startHereIds();
+    var lines = ['# Gordon’s Corner: materials', '', 'Exported ' + fmtDate(new Date().toISOString()) + ' (times in Melbourne time)', ''];
+    var arranged = api.arrangeMaterials(data.materials);
+    var add = function (m) {
+      var f = materialFacts(m, startIds);
+      var added = api.fmtAdded(m.added);
+      lines.push('- **' + inlineText(m.title) + '** (' + f.status + (f.place ? ', ' + f.place : '') + '): ' + f.openedText + '. ' + m.url);
+      if (m.note) lines.push('  - Note: ' + inlineText(m.note));
+      if (added) lines.push('  - Added: ' + added);
+      if (m.relatedModule) lines.push('  - Then: ' + inlineText(moduleTitle(m.relatedModule)) + ' (' + m.relatedModule + ')' + relatedNote(m.relatedModule));
+    };
+    arranged.all.forEach(add);
+    if (arranged.drafts.length) { lines.push('', '## Drafts (Gordon can’t see these yet)', ''); arranged.drafts.forEach(add); }
+    return lines.join('\n').trim() + '\n';
   }
 
   /* ---------------- Markdown export ---------------- */
@@ -315,7 +441,8 @@
     api.getAllAnswers().then(function (res) {
       data = build(res);
       var saved = api.lsGet('gc_reader_sel', null);
-      if (!selected) selected = saved && (saved === '__all' || data.modules.some(function (m) { return m.id === saved; })) ? saved : (data.modules[0] ? data.modules[0].id : '__all');
+      if (selected === MATERIALS && !data.materials) selected = null;
+      if (!selected) selected = saved && (saved === '__all' || (saved === MATERIALS && data.materials) || data.modules.some(function (m) { return m.id === saved; })) ? saved : (data.modules[0] ? data.modules[0].id : '__all');
       render();
     }, function (err) {
       root.innerHTML = '';
